@@ -356,7 +356,7 @@ test("Shizuku & 静默自更新 502 防护：Priv 不用标准带参 waitFor/isA
 
   // ShizukuSetup 激活回前台用动态包名（兼容开发版 cc.codrdev），且无线 ADB 保活首轮延迟 15s 不抢占 reactivateAsync
   const shzSrc = fs.readFileSync(path.join(root, "android", "java", "cc", "codroid", "ShizukuSetup.java"), "utf8");
-  assert.ok(!shzSrc.includes("-n cc.codroid/.MainActivity"), "ShizukuSetup 不应写死 cc.codroid 包名，以免开发版 cc.codrdev 切回错包");
+  assert.ok(!shzSrc.includes("-n cc.codaure/.MainActivity"), "ShizukuSetup 不应写死 cc.codaure 包名，以免开发版 cc.codrdev 切回错包");
   assert.ok(shzSrc.includes("ctx.getPackageName() + \"/\" + MainActivity.class.getName()"), "ShizukuSetup 应按当前应用包名切回前台");
   assert.ok(shzSrc.includes("scheduleWithFixedDelay(() -> keepaliveTick(worker), 15, 15, TimeUnit.SECONDS)"),
     "startKeepaliveWatch 首轮应延迟 15s，避免 0ms 抢占 busy 把开机/起服务的 reactivateAsync 顶掉");

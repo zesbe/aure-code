@@ -144,7 +144,7 @@ cccodroid 让执行回到你自己的设备上：云端只负责模型推理，�
 冻结期间正在跑的任务全部停住。cccodroid 测到跑任务时被冻结，会在设置页提示具体去哪里开。红魔 / 中兴：应用信息 → 应用的电池用量 → 电池优化 →
 **后台运行：允许**、**自启动：允许**。
 
-**离线安装**：先把 `devkit-cc.codroid.tar.gz` 下到手机上，首次启动时选「选择本地文件…」挑它，工具包本身不再下载。装之前会核对它是不是已发布的版本，无法识别的发布文件会提示风险并由你确认；Claude Code 仍需从官方渠道或备用镜像另行下载。
+**离线安装**：先把 `devkit-cc.codaure.tar.gz` 下到手机上，首次启动时选「选择本地文件…」挑它，工具包本身不再下载。装之前会核对它是不是已发布的版本，无法识别的发布文件会提示风险并由你确认；Claude Code 仍需从官方渠道或备用镜像另行下载。
 
 **版本**：v0.3.0 是第一个稳定版。每个大版本走 21 个小版本（0.3.0–0.3.20），当前版本以 [Releases](https://github.com/greyoak111/cccodroid/releases) 为准；每一版都能覆盖安装，数据和装好的东西都会保留。
 
@@ -181,7 +181,7 @@ cccodroid.apk（Java 外壳：安装器 + 前台服务 + WebView）
   └─ 网关 gateway/server.mjs + gw/（Node）：管理 claude 进程、事件流、队列、接口配置 → 界面 gateway/web/
 ```
 
-- **等长前缀改写**：Termux 的程序在编译期写死了 `/data/data/com.termux/` 前缀。包名 `cc.codroid` 与 `com.termux` 一样是 10 个字符，于是逐字节替换就能让 RUNPATH、shebang、配置路径全部指对，不需要 `LD_LIBRARY_PATH`、包装脚本或二进制补丁。zip / jmod 归档内部的条目同样改写。详见 [devkit/README.md](devkit/README.md)。
+- **等长前缀改写**：Termux 的程序在编译期写死了 `/data/data/com.termux/` 前缀。包名 `cc.codaure` 与 `com.termux` 一样是 10 个字符，于是逐字节替换就能让 RUNPATH、shebang、配置路径全部指对，不需要 `LD_LIBRARY_PATH`、包装脚本或二进制补丁。zip / jmod 归档内部的条目同样改写。详见 [devkit/README.md](devkit/README.md)。
 - **seccomp**：安卓给应用进程装了系统调用白名单，白名单外的调用直接用 SIGSYS 杀进程。Android 14 不放行 `epoll_pwait2`，Claude Code 一启动就会被杀。[`seccomp-enosys.c`](android/native/seccomp-enosys.c) 把这类调用改成返回 ENOSYS，让程序走自己的回退路径；静态二进制用 `enosys-run` 从外面（ptrace）做同一件事。
 - **targetSdk 36**：安卓 10 起，targetSdk 29 以上的应用不能直接执行自己数据目录里的文件。常规包仍是 targetSdk 28；36 版把 glibc 加载器放进 APK 的原生库目录（系统允许执行那里），bionic 程序经 `/system/bin/linker64` 启动，再由一个 exec 垫片（[`exec-shim.c`](android/native/exec-shim.c)）在每次启动程序时自动改写成这两种方式之一。Go 等直发裸 `execve` 的程序由 [`libccrun.so`](android/native/loader-run.c) 跳板接住，多级子命令也走同一条链。两套包功能一样；各组件的兼容性与验证状态以扩展页和签名索引为准。
 - **网关访问控制**：网关只听回环地址：界面优先走专用的 127.0.0.2，不可达时回退 127.0.0.1，本机工具也走 127.0.0.1。`/api/*` 必须带应用私有目录里的 256 位令牌，并校验 Host 与 Origin；会话 Cookie 只认界面当前使用的回环地址，内置浏览器会拦掉这个地址。正常走 127.0.0.2 时，Cookie 不会落到同机别的服务手里；若已回退到 127.0.0.1，用户主动在内置浏览器打开同地址的其他服务时可能带上会话 Cookie，不应在这个地址开不可信服务。App 自己发的请求不带令牌原文，而是按次签名（HMAC，签进时间戳、一次性随机数、本次启动编号、监听地址、方法和请求体哈希），截到了也没法重放。App 交凭据前还会先让网关用令牌回一道 HMAC 题，证明端口上答话的是真网关。手机上别的应用、浏览器里的网页都驱动不了它。
@@ -222,7 +222,7 @@ cccodroid.apk（Java 外壳：安装器 + 前台服务 + WebView）
   - 应用不生成持久化安装 ID（`iid`）、不上传崩溃或用量统计，未集成 Google Play Services、ML Kit、Firebase、Sentry 或任何广告 SDK；前端全部脚本与字体均随包离线内置于 [`gateway/web/vendor/`](gateway/web/vendor/)。
   - 拉起官方 Claude Code 子进程时，网关在 [`gateway/gw/claude.mjs`](gateway/gw/claude.mjs)（`claudeEnv`）中固定注入 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"`，主动关闭上游 CLI 内置的非必要遥测与后台自更新请求。
 - **凭据隔离、本地统计与诊断脱敏**：
-  - 清单声明 `android:allowBackup="false"`（[`android/AndroidManifest.xml`](android/AndroidManifest.xml)），会话、设置与密钥仅存于应用私有目录 `/data/data/cc.codroid/files/home/`，不进系统云备份。
+  - 清单声明 `android:allowBackup="false"`（[`android/AndroidManifest.xml`](android/AndroidManifest.xml)），会话、设置与密钥仅存于应用私有目录 `/data/data/cc.codaure/files/home/`，不进系统云备份。
   - 第三方 API Key 存于 `0600` 权限私有文件，经 Claude Code 的 `apiKeyHelper` 按需读取，**不注入子进程环境变量**（[`gateway/gw/claude.mjs`](gateway/gw/claude.mjs) `claudeEnv`）；官方订阅登录态显式删除 `ANTHROPIC_BASE_URL` 直连 Anthropic，绝不经过本机协议桥。
   - 本机网关仅绑定回环地址：界面优先使用 `127.0.0.2`，不可达时回退 `127.0.0.1`，本机工具也走后者。所有接口要求 256 位安装令牌、Host/Origin 核验与启动期派生的单次防重放 HMAC 签名（[`gateway/gw/access.mjs`](gateway/gw/access.mjs)、[`android/java/cc/codroid/Events.java`](android/java/cc/codroid/Events.java)）；会话 Cookie 只认当前界面地址，内置浏览器拦截该地址。回退到 `127.0.0.1` 时，用户主动打开同地址的其他本机服务可能携带 Cookie，应避免在此运行不可信服务。
   - 「用量」页仅统计本地会话文件，零网络请求（[`gateway/gw/usage.mjs`](gateway/gw/usage.mjs)）；「打包诊断」在调用系统分享面板前本地抹除密钥、令牌、邮箱与你发出的消息正文且不含会话记录（[`android/java/cc/codroid/Share.java`](android/java/cc/codroid/Share.java) `bundleLogs`）；「到 GitHub 反馈」仅在你主动点击时拼出浏览器预填链接供你审阅（[`gateway/gw/feedback.mjs`](gateway/gw/feedback.mjs) `issueDraft`）。
@@ -276,7 +276,7 @@ cccodroid 免费开源，没有服务端，不提供、不代付、不转售任�
 ```sh
 sh scripts/build.sh                 # javac → d8 → aapt2 → 签名，产出 dist/cccodroid.apk（targetSdk 28）
 TARGET_SDK=36 sh scripts/build.sh   # 36 版；发版时 scripts/ship.mjs 两套都出
-node devkit/devkit.mjs build --target cc.codroid   # 构建开发工具包（也可由 CI 完成）
+node devkit/devkit.mjs build --target cc.codaure   # 构建开发工具包（也可由 CI 完成）
 ```
 
 **不用自己配环境**：对符合工作流路径过滤条件的 PR 和 main 推送，GitHub Actions 会构建 targetSdk 28 和 36 两套 APK，在那次运行的 Artifacts 里下载（见 [.github/workflows/apk.yml](.github/workflows/apk.yml)）；只改不相关路径时不一定触发。推到 main 的用正式钥匙签，能直接覆盖安装；别人仓库来的 PR 用临时测试钥匙签，要先卸载正式版才能装，建议装在测试机上。

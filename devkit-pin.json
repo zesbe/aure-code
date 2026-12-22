@@ -1,15 +1,15 @@
 {
  "tag": "devkit-2026.11.21.2",
  "base": "https://github.com/greyoak111/cccodroid/releases/download/devkit-2026.11.21.2/",
- "target": "cc.codroid",
+ "target": "cc.codaure",
  "compat": 1,
  "gz": {
-  "file": "devkit-cc.codroid.tar.gz",
+  "file": "devkit-cc.codaure.tar.gz",
   "sha256": "2bb52baec3174d2565aa645f3a56286733899317bc22b609772f149c5a00a86a",
   "bytes": 705116909
  },
  "tar": {
-  "file": "devkit-cc.codroid.tar",
+  "file": "devkit-cc.codaure.tar",
   "sha256": "027c2aa1d7edfa00bda62da7181edf8fcdc1b8fae96d541a4503dcfd863123e8",
   "bytes": 1956731904
  },

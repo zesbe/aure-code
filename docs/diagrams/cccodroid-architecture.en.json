@@ -507,7 +507,7 @@
  "boundaries": [
   {
    "kind": "region",
-   "label": "cc.codroid app sandbox (writes only its private dirs)",
+   "label": "cc.codaure app sandbox (writes only its private dirs)",
    "wraps": [
     "ui",
     "svc",

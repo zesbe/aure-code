@@ -9,7 +9,7 @@ cccodroid 没有用户账号体系、没有后端业务服务器、没有对话�
 - **零第一方遥测与闭源统计 SDK**：应用不包含任何使用统计上报、持久化设备实例 ID（`iid`）、崩溃自动上传，也未集成 Google Play Services、ML Kit、Firebase、Sentry 等任何闭源统计或广告 SDK。界面所用的全部脚本与字体（[`gateway/web/vendor/`](gateway/web/vendor/)）均随包离线内置，不请求任何外部 CDN。
 - **主动抑制上游 CLI 非必要流量**：网关拉起官方 Claude Code 子进程时，在 [`gateway/gw/claude.mjs`](gateway/gw/claude.mjs)（`claudeEnv`）中固定注入 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"`，关闭 Claude Code 内置的非必要遥测与自更新后台请求。
 - **凭据与会话只留本机私有目录**：
-  - 应用声明 `android:allowBackup="false"`（[`android/AndroidManifest.xml`](android/AndroidManifest.xml)），对话记录、API 密钥与登录凭据存放在应用私有目录 `/data/data/cc.codroid/files/home/` 下，不进系统云备份。
+  - 应用声明 `android:allowBackup="false"`（[`android/AndroidManifest.xml`](android/AndroidManifest.xml)），对话记录、API 密钥与登录凭据存放在应用私有目录 `/data/data/cc.codaure/files/home/` 下，不进系统云备份。
   - API Key 存放在 `0600` 权限的私有文件里，经 Claude Code 的 `apiKeyHelper` 按需读取，**不放进子进程环境变量**，防止工具子进程执行 `env` 时意外把密钥打进对话记录（[`gateway/gw/claude.mjs`](gateway/gw/claude.mjs) `claudeEnv`）。
   - 官方账户登录态直连 Anthropic 官方接口（显式清除 `ANTHROPIC_BASE_URL`，不经过本机协议桥，[`gateway/gw/claude.mjs`](gateway/gw/claude.mjs)）。
 - **本地用量与诊断脱敏**：

@@ -1,26 +1,22 @@
 {
- "tag": "devkit-2026.11.21.2",
- "base": "https://github.com/greyoak111/cccodroid/releases/download/devkit-2026.11.21.2/",
+ "tag": "devkit-2026.12.22.2",
+ "base": "https://github.com/zesbe/aure-code/releases/download/devkit-2026.12.22.2/",
  "target": "cc.codaure",
  "compat": 1,
  "gz": {
   "file": "devkit-cc.codaure.tar.gz",
-  "sha256": "2bb52baec3174d2565aa645f3a56286733899317bc22b609772f149c5a00a86a",
-  "bytes": 705116909
+  "sha256": "73a05973e712179cc6dfda213f3d3702de84a654c3c905e3493492c87d828194",
+  "bytes": 716841764
  },
  "tar": {
   "file": "devkit-cc.codaure.tar",
-  "sha256": "027c2aa1d7edfa00bda62da7181edf8fcdc1b8fae96d541a4503dcfd863123e8",
-  "bytes": 1956731904
+  "sha256": "111d3e5f33804fcfd5a06fc2f90b3517c6bab4d562513dc9527eec4675bfd45b",
+  "bytes": 1980227072
  },
+ "lockSigned": false,
  "lock": {
   "file": "devkit.lock.json",
-  "sha256": "999d3bc7da77cc818192f078097738e31a1e9192303a72c0cd31ac328feb5423",
-  "bytes": 138322
- },
- "modules": {
-  "file": "modules.json",
-  "sha256": "da6f96cfa2bbdad8ba332efcac8a7c1b0e78cf553b3950697216a8977827885f",
-  "bytes": 101387
+  "sha256": "7014d19357f85ad5921a536264972065f38a08878a6ff3f560ae7a62dd45eb8c",
+  "bytes": 144796
  }
 }

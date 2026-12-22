@@ -19,11 +19,14 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = process.env.HOME;
 const REPO = "greyoak111/cccodroid";
-const F = "/data/user/0/li.dsh.claudecli/files", P = `${F}/toolchain/dshtc/prefix`;
+// 旧开发端（li.dsh.claudecli）的工具链目录在就用它；否则是 cccodroid 终端：aapt2 在 PATH，钥匙在 ~/.bldtools（和 build.sh 一致）
+const F = "/data/user/0/li.dsh.claudecli/files", P = `${F}/toolchain/dshtc/prefix`, OLD = fs.existsSync(P);
+const BLD = process.env.BLDTOOLS || (OLD ? `${F}/bldtools` : path.join(HOME, ".bldtools"));
 const MANI = path.join(ROOT, "android/AndroidManifest.xml");
 const WN = path.join(ROOT, "android/assets/whatsnew");
 const APK = path.join(ROOT, "dist/cccodroid.apk");
@@ -54,10 +57,28 @@ const save = () => { if (!DEV) fs.writeFileSync(SF, JSON.stringify(state, null, 
 const sh = (cmd, args, o = {}) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"], ...o }).trim();
 const run = (cmd, args, o = {}) => { const r = spawnSync(cmd, args, { stdio: "inherit", ...o }); if (r.status !== 0) throw new Error(`${cmd} ${args.slice(0, 3).join(" ")} … 退出码 ${r.status}`); };
 const git = (...a) => sh("git", ["-c", "safe.directory=*", "-C", ROOT, ...a]);
-const gitc = (...a) => sh("git", ["-c", "safe.directory=*", "-c", "user.name=greyoak111", "-c", "user.email=suny96636@gmail.com", "-C", ROOT, ...a]);
+const gitc = (...a) => sh("git", ["-c", "safe.directory=*", "-c", "user.name=greyoak111", "-c", "user.email=kbai2743@gmail.com", "-C", ROOT, ...a]);
 const shaFile = (f) => crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex");
 const mani = () => { const s = fs.readFileSync(MANI, "utf8"); return { code: +s.match(/android:versionCode="(\d+)"/)[1], name: s.match(/android:versionName="([^"]*)"/)[1] }; };
-const cmpVer = (a, b) => { const x = a.split(/[.-]/).map(Number), y = b.split(/[.-]/).map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; };
+// 版本比较：先比主版本号；相同时正式版 > 预发布，预发布之间按「字母 + 数字」逐段比（beta1 < beta2 < rc1）。
+// 以前整串按 . - 切开转数字，beta1 成了 NaN 当 0，同底版本的 beta→正式、beta1→beta2 都被拦下（#136）
+const cmpVer = (a, b) => {
+  const [ab, ...ap] = String(a).split("-"), [bb, ...bp] = String(b).split("-");
+  const x = ab.split(".").map(Number), y = bb.split(".").map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; }
+  const pa = ap.join("-"), pb = bp.join("-");
+  if (!pa || !pb) return pa ? -1 : pb ? 1 : 0;
+  const seg = (s) => s.match(/\d+|\D+/g) || [];
+  const sa = seg(pa), sb = seg(pb);
+  for (let i = 0; i < Math.max(sa.length, sb.length); i++) {
+    const u = sa[i], v = sb[i];
+    if (u === undefined || v === undefined) return u === undefined ? -1 : 1;
+    const nu = /^\d/.test(u), nv = /^\d/.test(v);
+    const d = nu && nv ? +u - +v : u < v ? -1 : u > v ? 1 : 0;
+    if (d) return d;
+  }
+  return 0;
+};
 const wn = (lang) => path.join(WN, `v${VER}.${lang}.md`);
 // /sdcard 是 FUSE，刚写的小文件 stat 可能报旧大小：提交前逐个核 stat 与实际读到的字节数
 function fuseOk(files) {
@@ -65,7 +86,7 @@ function fuseOk(files) {
   if (bad.length) throw new Error("FUSE 报的大小和实际内容不一致（等几秒再跑）：\n  " + bad.join("\n  "));
 }
 const badging = (apk = APK) => {
-  const out = sh("env", [`LD_LIBRARY_PATH=${P}/lib`, `${P}/bin/aapt2`, "dump", "badging", apk]);
+  const out = OLD ? sh("env", [`LD_LIBRARY_PATH=${P}/lib`, `${P}/bin/aapt2`, "dump", "badging", apk]) : sh("aapt2", ["dump", "badging", apk]);
   const m = out.match(/versionCode='(\d+)' versionName='([^']*)'/);
   return { code: +m[1], name: m[2], pkg: (out.match(/package: name='([^']+)'/) || [])[1], sdk: +((out.match(/targetSdkVersion:'(\d+)'/) || [])[1] || 0) };
 };
@@ -75,6 +96,13 @@ const S = {
   preflight() {
     const br = git("rev-parse", "--abbrev-ref", "HEAD");
     if (br !== "main") throw new Error(`当前分支是 ${br}，发版要在 main 上`);
+    // 防未配 Git 身份把 @local 占位邮箱推上公开主干
+    let unpushed = "";
+    try { unpushed = git("log", "--format=%h %an <%ae> | %cn <%ce>", "origin/main..HEAD"); } catch {}
+    const badAuthors = unpushed.split("\n").filter((l) => /@local\b|antigravity@local/i.test(l));
+    if (badAuthors.length) {
+      throw new Error("待推送提交含占位邮箱（@local），请先 git rebase 修正作者身份后再发版：\n  " + badAuthors.join("\n  "));
+    }
     const cur = mani();
     if (cur.name !== VER && cmpVer(VER, cur.name) <= 0) throw new Error(`${VER} 不比当前 ${cur.name} 新`);
     for (const l of ["zh", "en"]) if (!fs.existsSync(wn(l)) || !fs.readFileSync(wn(l), "utf8").trim()) throw new Error(`缺更新说明 ${path.relative(ROOT, wn(l))}`);
@@ -83,14 +111,31 @@ const S = {
     // sh() 会 trim，第一行开头的空格没了，不能按固定 3 个字符切路径
     const dirty = git("status", "--porcelain").split("\n").filter(Boolean).map((l) => l.replace(/^[ MADRCUT?!]{1,2} /, "")).filter((f) => !allowed(f));
     if (dirty.length) throw new Error("工作区还有别的没提交的改动，先提交或收起：\n  " + dirty.join("\n  "));
-    for (const f of [`${F}/bldtools/cccodroid-release.json`, `${F}/bldtools/gh-token-cccodroid`]) if (!fs.existsSync(f)) throw new Error(`缺 ${f}`);
+    for (const f of [`${BLD}/cccodroid-release.json`, `${BLD}/gh-token-cccodroid`]) if (!fs.existsSync(f)) throw new Error(`缺 ${f}`);
+    // 与 .github/workflows/apk.yml 全套门禁完全对齐
+    run("node", [path.join(ROOT, "scripts/appjs.mjs")], { cwd: ROOT });
+    run("node", [path.join(ROOT, "scripts/contrast.mjs")], { cwd: ROOT });
+    run("node", [path.join(ROOT, "i18n/scan.mjs"), "--all"], { cwd: ROOT });
     run("node", [path.join(ROOT, "scripts/test.mjs")], { cwd: ROOT });      // 网关测试不过就不发
+    run("sh", [path.join(ROOT, "scripts/java-tests.sh")], { cwd: ROOT });
     console.log(`  当前 ${cur.name}（${cur.code}）→ ${VER}`);
   },
   bump() {
     const cur = mani();
     if (cur.name === VER) { console.log(`  已是 ${VER}（versionCode ${cur.code}）`); state.code = cur.code; return; }
-    const code = cur.code + 1;
+    // 扫描所有历史标签的 versionCode 取最大值，避免预发布/测试包已占更高 versionCode 导致覆盖安装报降级
+    let maxTagCode = cur.code;
+    try {
+      const tags = git("tag", "-l", "v*").split("\n").filter(Boolean);
+      for (const t of tags) {
+        try {
+          const ms = git("show", `${t}:android/AndroidManifest.xml`);
+          const m = ms.match(/android:versionCode="(\d+)"/);
+          if (m && +m[1] > maxTagCode) maxTagCode = +m[1];
+        } catch {}
+      }
+    } catch {}
+    const code = maxTagCode + 1;
     let s = fs.readFileSync(MANI, "utf8");
     s = s.replace(/android:versionCode="\d+"/, `android:versionCode="${code}"`).replace(/android:versionName="[^"]*"/, `android:versionName="${VER}"`);
     fs.writeFileSync(MANI, s);
@@ -99,6 +144,7 @@ const S = {
   },
   changelog() {
     run("node", [path.join(ROOT, "scripts/changelog.mjs")], { cwd: ROOT });
+    if (VER.includes("-")) { console.log(`  预发布版本 ${VER} 不写入正式更新日志`); return; }
     for (const l of ["zh", "en"]) {
       const j = JSON.parse(fs.readFileSync(path.join(ROOT, `gateway/web/changelog/${l}.json`), "utf8"));
       if (!j.some((x) => x.v === VER)) throw new Error(`更新日志 ${l}.json 里没有 ${VER}`);
@@ -110,7 +156,7 @@ const S = {
     git("add", ...files);
     if (!git("diff", "--cached", "--name-only")) { console.log("  没有要提交的（已提交过）"); state.commit = git("rev-parse", "HEAD"); return; }
     const title = TITLE || fs.readFileSync(wn("zh"), "utf8").split("\n").map((l) => l.replace(/^#+\s*/, "").trim()).find(Boolean) || "";
-    gitc("commit", "-q", "-m", `v${VER}${title ? "：" + title : ""}\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`);
+    gitc("commit", "-q", "-m", `v${VER}${title ? "：" + title : ""}\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>`);
     state.commit = git("rev-parse", "HEAD");
     console.log("  " + git("log", "--oneline", "-1"));
   },
@@ -141,6 +187,7 @@ const S = {
     }
     // 包里的前端要和工作树一致（打包后又改了代码就不算数）
     if (!DEV && git("status", "--porcelain")) throw new Error("打包后工作区又有改动，重打：--from build");
+    state.head = git("rev-parse", "HEAD");
     console.log(`  ${b.name}（${b.code}） ${(state.size / 1048576).toFixed(2)} MB  sha256 ${state.sha}`);
   },
   push() {
@@ -209,7 +256,9 @@ Object.assign(S, {
     const apk = /targetSdk=(\d+)/.test(cur) && +cur.match(/targetSdk=(\d+)/)[1] >= 29 && fs.existsSync(APK36) ? APK36 : APK;
     const size = fs.statSync(apk).size;
     console.log(`  装 ${path.basename(apk)}`);
-    run("priv", [`cat '${apk}' | pm install -r -S ${size}`]);
+    // 安装包从本进程经标准输入交给 priv：priv 是 shell 身份（uid 2000），读不到应用私有目录里的文件（0.6.8 发版时 cat 报 Permission denied）
+    const fd = fs.openSync(apk, "r");
+    try { run("priv", [`pm install -r -S ${size}`], { stdio: [fd, "inherit", "inherit"] }); } finally { fs.closeSync(fd); }
     const v = sh("priv", ["dumpsys package cc.codroid | grep -m1 versionName"]);
     console.log("  已装：" + v.trim());
     // 装完把应用打开（和应用内更新一样）：刚装完系统可能还在做安装后扫描、头一次启动会被丢掉，起不来就再拉
@@ -241,6 +290,19 @@ for (const s of plan) {
   if (PUBLIC.includes(s) && state.done.verify === "assumed") {
     try { await S.verify(); state.done.verify = new Date().toISOString(); save(); }
     catch (e) { console.error(`✗ verify（${s} 之前补核）：${e.message}`); save(); process.exit(1); }
+  }
+  // 续跑时 verify 可能是上次的：对外之前核对提交和两个包还是验过的那份，变了就作废 verify 及之后的步骤（审查 v0.5.20 10-002）
+  if (PUBLIC.includes(s) && !DEV) {
+    const why = state.head !== git("rev-parse", "HEAD") ? "提交变了"
+      : !fs.existsSync(APK) || shaFile(APK) !== state.sha || fs.statSync(APK).size !== state.size ? "cccodroid.apk 变了"
+      : !fs.existsSync(APK36) || shaFile(APK36) !== state.sha36 || fs.statSync(APK36).size !== state.size36 ? "cccodroid-36.apk 变了"
+      : git("status", "--porcelain") ? "工作区有改动" : "";
+    if (why) {
+      for (const k of STEPS.slice(STEPS.indexOf("verify"))) delete state.done[k];
+      save();
+      console.error(`✗ ${s} 之前核对：${why}，和验过的不是同一份。重跑 verify：node scripts/ship.mjs ${VER} --from verify${PUBLISH ? " --publish" : ""}`);
+      process.exit(1);
+    }
   }
   try { await S[s](); } catch (e) {
     console.error(`✗ ${s}：${e.message}\n  修好后再跑同一条命令，会从 ${s} 接着来`);

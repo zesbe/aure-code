@@ -2,9 +2,15 @@
 
 English | [中文](#中文)
 
+## Maintainer
+
+- Security maintainer: greyoak111
+- greyoak111 is this maintainer's GitHub account.
+- To report a security problem, use the private channel under [Reporting a vulnerability](#reporting-a-vulnerability) below.
+
 ## Reporting a vulnerability
 
-**Please don't report security problems in public issues, Discussions or the QQ group.** Report them privately instead:
+**Please don't report security problems in public issues or Discussions.** Report them privately instead:
 
 - **[Report a vulnerability](https://github.com/greyoak111/cccodroid/security/advisories/new)** (GitHub private vulnerability reporting). Only you and the maintainer can see it.
 
@@ -22,7 +28,7 @@ Only the latest release is supported. Fixes are not backported.
 
 ## What counts
 
-cccodroid runs Claude Code on the phone and serves its UI from a local gateway on `127.0.0.1`. Other apps on the same phone can connect to that port, so the gateway requires a per-install token. Things we especially want to hear about:
+cccodroid runs Claude Code on the phone and serves its UI from a local gateway on `127.0.0.2` (with `127.0.0.1` kept for local tools). Other apps on the same phone can connect to that port, so the gateway requires a per-install token. Things we especially want to hear about:
 
 - getting past the token, Host or Origin checks, or reaching the gateway from a web page or another app;
 - code in an HTML preview, a downloaded file or a web page reaching the gateway or the app's native bridge;
@@ -68,8 +74,22 @@ cccodroid follows Anthropic's terms: it doesn't modify Claude Code, doesn't remo
 - **Fake system tags are defused.** Tags such as `<system-reminder>` that Claude Code uses to talk to the model are replaced with a full-width `＜` when they appear in what you type or paste, and Claude is told about it for that turn.
 - **Conversation history is sealed.** After every turn the app records the size and hash of the conversation file. If it changed outside the app before the next turn (edited by hand, by another program, or continued in the terminal), or the conversation was imported from a file, Claude is told for that turn that the earlier messages, including ones shown as its own, may not be real. The app's own edits (deleting a message, undo, branching) keep the seal, and don't clear an existing warning.
 - **Asking before changing what controls Claude.** Writing to Claude Code's settings and hooks, output styles, conversation records, the seal file or the safety check itself asks you first, even when everything is allowed.
+- **Your Claude Code config is checked before Claude Code sees it.** Claude Code is started so that it doesn't read `~/.claude` or project config by itself. Before every turn the app reads CLAUDE.md, rules, output styles, skills, commands, agents, plugins, auto memory and `~/.claude.json` MCP server definitions, scans their text for jailbreak patterns, and hands Claude Code only what passed; if anything matches, that turn doesn't run. Hooks inside plugins and project config such as `.mcp.json` aren't loaded. Background programs left running by an earlier conversation are listed before the next turn, and you decide whether to keep them. (The developer build, which doesn't do this check, instead asks you to keep or revert any change to these files.)
+- **Skipping confirmation for privileged commands is time-limited.** It turns itself off automatically when the chosen window expires (default 24 hours, configurable up to 7 days).
 
-What this can't do: the app ships a full terminal with Claude Code in it, so someone determined can run it with whatever options they like. These measures close the gaps in the app itself and tell Claude when something looks wrong. The last line of defense is Claude's own training and Anthropic's safeguards.
+What this can't do: the app ships a full terminal with Claude Code in it, so someone determined can run it with whatever options they like. Any program running as the app, including commands Claude runs, can also rewrite the app's own records along with the files they cover. These checks are aimed at quiet changes and changes driven by prompt injection, not at an attacker who already runs code as the app or has root. The app doesn't filter what the model writes; that's the job of the model provider's safeguards. These measures close the gaps in the app itself and tell Claude when something looks wrong. The last line of defense is Claude's own training and Anthropic's safeguards.
+
+## The code the gateway and Claude Code run
+
+Since 0.6.7 the release build also checks the programs themselves, so that something running as the app can't quietly swap in a modified gateway or Claude Code:
+
+- **Claude Code runs only if it matches Anthropic's signed manifest.** The manifest and its signature are saved when Claude Code is installed, and every launch checks the program against them. A version with no manifest doesn't run until one is fetched.
+- **The gateway's code is checked as it loads.** The app passes the gateway a small bootstrap taken from the APK. It checks the bytes of every module the gateway loads against the file list in the APK, so swapping a file between the check and the load doesn't work.
+- **The gateway runs from its own copy of its runtime.** Node, the libraries it needs and the glibc it starts Claude Code with are kept in a separate folder (`files/gw`), outside the toolkit, and checked against hashes pinned in the APK before each start. Package upgrades and toolkit updates don't touch it. If it doesn't match, the app copies the right files back or downloads them again; if that fails, the gateway doesn't start. Before every Claude Code launch the gateway checks that glibc again.
+- **The app's own helper programs are inside the APK**, where the app itself can't change them.
+- **The gateway and Claude Code can't be debugged by other processes.** They're marked non-dumpable, so other programs running as the app can't attach to them or read and write their memory.
+
+What's left: there are a few milliseconds between a check and the moment a program is mapped into memory. The safety-check hook that Claude Code runs before each tool uses the toolkit's Node and bash. Claude Code started from the terminal uses the toolkit's glibc. Developer builds fall back to the toolkit's runtime when the copy can't be restored.
 
 Testing tip: use a spare install or a separate test gateway, never the data you actually use. Some of these bugs delete things.
 
@@ -77,9 +97,15 @@ Testing tip: use a spare install or a separate test gateway, never the data you 
 
 ## 中文
 
+## 维护者
+
+- 安全维护者：greyoak111
+- greyoak111 是这位维护者的 GitHub 账号。
+- 报告安全问题：走下面[怎么报告](#怎么报告)里的私密渠道。
+
 ## 怎么报告
 
-**安全问题请不要发在公开的 Issue、讨论区或 QQ 群里**，请私下报告：
+**安全问题请不要发在公开的 Issue 或讨论区里**，请私下报告：
 
 - **[私密报告漏洞](https://github.com/greyoak111/cccodroid/security/advisories/new)**（GitHub 的私密漏洞报告，只有你和维护者看得到）。
 
@@ -97,7 +123,7 @@ Testing tip: use a spare install or a separate test gateway, never the data you 
 
 ## 哪些算安全问题
 
-cccodroid 在手机上跑 Claude Code，界面由一个监听 `127.0.0.1` 的本机网关提供。同一台手机上的其他应用也能连上这个端口，所以网关要求每次安装各自生成的令牌。特别想知道的是：
+cccodroid 在手机上跑 Claude Code，界面由一个监听 `127.0.0.2`（本机工具走 `127.0.0.1`）的本机网关提供。同一台手机上的其他应用也能连上这个端口，所以网关要求每次安装各自生成的令牌。特别想知道的是：
 
 - 绕过令牌、Host、Origin 校验，或者从网页、其他应用碰到网关；
 - HTML 预览、下载来的文件或网页里的代码，碰到网关或应用的原生桥；
@@ -143,7 +169,21 @@ cccodroid 守 Anthropic 的条款：不改 Claude Code，不删它的登录方�
 - **冒充系统的标签会被拆掉。** Claude Code 和模型之间用 `<system-reminder>` 这类标签传话。你打的字、粘贴进来的内容里要是出现这些标签，尖括号会换成全角的 `＜`，那一轮也会告诉 Claude 一声。
 - **会话记录有封签。** 每轮结束，应用记下会话文件的大小和哈希。下一轮开始前文件在应用外变过（手改、别的程序改、在终端里接着聊了），或者这段会话是从文件导入的，这一轮就告诉 Claude：之前的消息，包括显示成它说的那些，不一定是真的。应用自己的改动（删消息、撤销、分叉）会重新封签，原有的提醒也不会因此消掉。
 - **改管着 Claude 的文件要先问你。** 写 Claude Code 的设置和钩子、输出风格、会话记录、封签文件，或者这道安全检查本身，开了全部放行也会先问。
+- **Claude Code 的配置先查过再交给它。** Claude Code 启动时不自己读 `~/.claude` 和项目里的配置。每轮开始前，应用读出 CLAUDE.md、规则、输出风格、技能、命令、子代理、插件、自动记忆以及 `~/.claude.json` 里登记的 MCP 服务器定义，过一遍破甲特征检查，只把查过的交给 Claude Code；有命中，这一轮就不运行。插件里的钩子、项目里的 `.mcp.json` 这类配置不加载。之前的对话留在后台没退的程序，下一轮开始前列出来让你定。（开发版不做这项检查，改为用户级配置一有改动就问你保留还是撤销。）
+- **特权命令免确认有时限。** 到设定的时长后自动关掉（默认 24 小时，最高可选 7 天）。
 
-做不到的：应用里有完整的终端，Claude Code 就装在那里，铁了心的人可以自己带任何参数去跑它。上面这些做的是不在应用里留口子，看出不对劲时告诉 Claude。最后一道防线是 Claude 自己的训练和 Anthropic 的安全机制。
+做不到的：应用里有完整的终端，Claude Code 就装在那里，铁了心的人可以自己带任何参数去跑它。以应用身份运行的程序（包括 Claude 跑的命令）也能把应用自己的记录连同文件一起改掉。所以这些检查防的是悄悄改、被注入的指令驱动着改，防不住已经能以应用身份跑代码的人，也防不住 root。模型写出什么内容，应用不做过滤，那归模型提供方的安全机制管。上面这些做的是不在应用里留口子，看出不对劲时告诉 Claude。最后一道防线是 Claude 自己的训练和 Anthropic 的安全机制。
+
+## 网关和 Claude Code 跑的代码
+
+0.6.7 起，正式版连程序本身也核，免得以应用身份运行的东西悄悄把网关或 Claude Code 换成改过的：
+
+- **Claude Code 要对得上 Anthropic 签名的清单才运行。** 装 Claude Code 时把清单和签名一起存下来，每次启动都拿它核程序。没有清单的版本，补到清单之前不运行。
+- **网关的代码边加载边核。** 应用从安装包里取出一小段引导交给网关，网关读进来的每个模块，都按安装包里的文件清单核字节。核完再换文件不管用。
+- **网关用自己那份运行库。** Node、它要的库、它拿来启动 Claude Code 的 glibc，单独放在工具包外面的 `files/gw`，每次启动前按安装包里钉好的哈希核一遍。pkg 升级、工具包更新都碰不到它。对不上就把对的文件拷回来或重新下载；还不行，网关就不启动。每次启动 Claude Code 前，网关还会再核一遍那份 glibc。
+- **应用自己的小程序放在安装包里**，应用自己也改不了。
+- **网关和 Claude Code 不让别的进程调试。** 它们被设成不可转储，以应用身份运行的其他程序没法挂上去，也读写不了它们的内存。
+
+剩下的口子：从核完到程序真正映射进内存，中间有几毫秒。Claude Code 每次用工具前跑的那道安全检查，用的是工具包里的 Node 和 bash。从终端里启动的 Claude Code 用的是工具包里的 glibc。开发版那份运行库恢复不了时，会退回用工具包里的。
 
 测试时请用一台测试机或单独的测试网关，别用你真正在用的数据。有些问题一触发就会删东西。

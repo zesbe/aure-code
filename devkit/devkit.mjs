@@ -16,7 +16,7 @@
 //
 //  为什么目标包名必须恰好 10 个字符：Termux 的前缀是编译期写死进二进制的，
 //  ELF 里是定长槽。"com.termux" 是 10 个字符，换成同样长的包名就是逐字节等长替换，
-//  RUNPATH、shebang、配置路径一次全对，不用打任何补丁。
+//  RUNPATH、shebang、配置路径一次全对。Go 例外：go-rebuild.mjs 修正 Android runtime argv 并补 exec 回退。
 //
 //  用法: node devkit.mjs build --target li.dsh.dkt [--groups core,build] [--out DIR]
 //        node devkit.mjs resolve [--groups ...]          只列闭包和体积
@@ -29,8 +29,9 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
-import { execFileSync, execFile } from "node:child_process";
+import { execFileSync, execFile, spawn } from "node:child_process";
 import * as xzNs from "./vendor/xz-decompress/dist/package/xz-decompress.js";
+import { loadGoOverlay } from "./go-overlay.mjs";
 const xz = xzNs.default ?? xzNs;
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -89,18 +90,28 @@ async function loadIndex(repos = REPOS) {
 }
 
 async function loadRepo(repo) {
-  const { base, dist, component, arch } = repo;
+  const { dist, component, arch } = repo;
   // Release 先验 Termux 自动构建钥的签名再用：清单签的是「cccodroid 打的包」，这一步保证包确实出自 Termux（审查 10-29 M4）。
-  // 和设备上 pkg.mjs 用同一份钥匙与验签代码（打 APK 时 build.sh 把 pgp.mjs 拷进 app/bin）；按需导入，开发端只拷了 devkit.mjs 也能加载
+  // 和设备上 pkg.mjs 用同一份钥匙与验签代码（打 APK 时 build.sh 把 pgp.mjs 拷进 app/bin）；按需导入，开发端只拷了 devkit.mjs 也能加载。
+  // Release 和 Release.gpg 要从同一个源成对取、验不过就换下一个源：CDN 镜像在 Termux 发版窗口会
+  // 把新的 Release 和旧的 Release.gpg 搭在一起（2026-11-16 实测 packages-cf.termux.dev），
+  // 只用一个源会把「镜像滞后」当成「上游换钥」整个仓库都用不了（pkg.mjs 里一直是换源重试的写法）
   const { TERMUX_KEYS, verifyDetached } = await import("./pgp.mjs");
-  const relBuf = await get(`${base}dists/${dist}/Release`);
-  verifyDetached(relBuf, (await get(`${base}dists/${dist}/Release.gpg`)).toString(), TERMUX_KEYS);
-  const rel = relBuf.toString();
-  const rp = `${component}/binary-${arch}/Packages.gz`;
-  const want = rel.split("SHA256:")[1].split("\n").find((l) => l.trim().endsWith(" " + rp));
-  if (!want) throw new Error("Release 里没有 " + rp);
-  const gz = await get(`${base}dists/${dist}/${rp}`);
-  if (sha256(gz) !== want.trim().split(/\s+/)[0]) throw new Error("Packages.gz 哈希与 Release 不符");
+  let relBuf = null, rel = null, gz = null, lastErr = null;
+  for (const base of [repo.base, ...(repo.mirrors || [])]) {
+    try {
+      const buf = await get(`${base}dists/${dist}/Release`);
+      verifyDetached(buf, (await get(`${base}dists/${dist}/Release.gpg`)).toString(), TERMUX_KEYS);
+      relBuf = buf; rel = buf.toString();
+      const rp = `${component}/binary-${arch}/Packages.gz`;
+      const want = rel.split("SHA256:")[1].split("\n").find((l) => l.trim().endsWith(" " + rp));
+      if (!want) throw new Error("Release 里没有 " + rp);
+      gz = await get(`${base}dists/${dist}/${rp}`);
+      if (sha256(gz) !== want.trim().split(/\s+/)[0]) throw new Error("Packages.gz 哈希与 Release 不符");
+      break;
+    } catch (e) { lastErr = e; }
+  }
+  if (!relBuf || !rel || !gz) throw new Error(`${repo.name || "repo"}：所有源的 Release 都没过签名校验（最后：${lastErr && lastErr.message}）`);
   const date = (rel.match(/^Date: (.+)$/m) || [])[1];
 
   const pkgs = new Map(), provides = new Map();
@@ -109,7 +120,7 @@ async function loadRepo(repo) {
     for (const l of blk.split("\n")) { const m = l.match(/^([\w-]+): (.*)$/); if (m) f[m[1]] = m[2]; }
     if (!f.Package) continue;
     const p = {
-      name: f.Package, version: f.Version, file: f.Filename, sha256: f.SHA256, size: +f.Size,
+      name: f.Package, version: f.Version, license: f.License || "", file: f.Filename, sha256: f.SHA256, size: +f.Size,
       isize: +(f["Installed-Size"] || 0) * 1024, source: f.Source || f.Package, homepage: f.Homepage || "",
       deps: [f["Pre-Depends"], f.Depends].filter(Boolean).join(", "),
       repo,
@@ -284,6 +295,61 @@ async function dataTar(deb) {
   throw new Error("不支持的压缩: " + m.name);
 }
 
+/** xz 解压直接落到文件：ghc 的 data.tar.xz 解开约 2.9 GB，不能再整包进内存（execFileSync maxBuffer 2 GB 会 ENOBUFS） */
+async function unxzToFile(data, outPath) {
+  if (XZ) {
+    return new Promise((ok, bad) => {
+      const out = fs.createWriteStream(outPath);
+      const child = spawn(XZ, ["-dc"], { env: XZENV, stdio: ["pipe", "pipe", "inherit"] });
+      let done = false, outDone = false, exited = false, exitCode = null, exitSig = null;
+      const fail = (e) => {
+        if (done) return;
+        done = true;
+        out.destroy();
+        try { child.kill(); } catch {}
+        bad(e);
+      };
+      const maybeOk = () => {
+        if (done || !outDone || !exited) return;
+        if (exitCode !== 0) return fail(new Error(`xz -dc 退出码 ${exitCode ?? exitSig}`));
+        done = true;
+        ok();
+      };
+      child.on("error", fail);
+      child.stdin.on("error", (e) => { if (e.code !== "EPIPE") fail(e); });   // 坏输入下 xz 提前退出会触发 EPIPE，让 exit 报真正退出码
+      child.stdout.on("error", fail);
+      child.stdout.pipe(out);   // 不消费 stdout 的话 xz 会写满管道缓冲后卡死
+      out.on("error", fail);
+      out.on("finish", () => { outDone = true; maybeOk(); });
+      child.on("exit", (code, sig) => {
+        exited = true; exitCode = code; exitSig = sig;
+        if (code !== 0) fail(new Error(`xz -dc 退出码 ${code ?? sig}`));
+        else maybeOk();
+      });
+      child.stdin.end(data);
+    });
+  }
+  await fs.promises.writeFile(outPath, await jsUnxz(data));
+}
+
+/** data.tar 解到临时文件（.xz 流式落到盘；.gz 流式解；裸 tar 原样写盘）。小归档（control/ldso）仍走内存版 dataTar */
+async function dataTarToFile(deb, outPath) {
+  const m = arMember(deb, "data.tar");
+  if (m.name.endsWith(".xz")) return unxzToFile(m.data, outPath);
+  if (m.name.endsWith(".gz")) {
+    return new Promise((ok, bad) => {
+      const out = fs.createWriteStream(outPath);
+      const gz = zlib.createGunzip();
+      gz.on("error", bad);
+      out.on("error", bad);
+      gz.pipe(out).on("finish", ok);
+      gz.end(m.data);
+    });
+  }
+  if (m.name === "data.tar") { await fs.promises.writeFile(outPath, m.data); return; }
+  throw new Error("不支持的压缩: " + m.name);
+}
+
 /** 流式算哈希（工具包 1.7GB，不整个读进内存） */
 function hashFile(file) {
   return new Promise((ok, bad) => {
@@ -320,9 +386,11 @@ function* readTar(buf) {
     if (type === "K") { longLink = str(body); continue; }
     if (type === "x") {
       pax = {};
-      for (let s = body.toString(), i = 0; i < s.length;) {
-        const sp = s.indexOf(" ", i), len = parseInt(s.slice(i, sp), 10);
-        const kv = s.slice(sp + 1, i + len - 1), eq = kv.indexOf("=");
+      // 长度是字节数：在 Buffer 上往前走，切出一条再按 UTF-8 解 —— 按字符走，中文路径会把后面的换行带进名字（#104 05-006）
+      for (let i = 0; i < body.length;) {
+        const sp = body.indexOf(0x20, i), len = parseInt(body.toString("latin1", i, sp), 10);
+        if (sp < 0 || !(len > sp - i + 1) || i + len > body.length) throw new Error("tar 损坏：pax 记录格式不对");
+        const kv = body.toString("utf8", sp + 1, i + len - 1), eq = kv.indexOf("=");
         pax[kv.slice(0, eq)] = kv.slice(eq + 1); i += len;
       }
       continue;
@@ -333,6 +401,56 @@ function* readTar(buf) {
     let link = pax.linkpath || longLink || str(h.subarray(157, 257));
     yield { name, link, type, mode: oct(h.subarray(100, 108)), mtime: oct(h.subarray(136, 148)), data: body };
     longName = longLink = null; pax = {};
+  }
+}
+
+/** 文件背板的 readTar：条目逐个读、不整包进内存。语义与 readTar 完全一致（同一个 512 头解析），产出逐字节相同 */
+function* readTarFile(file) {
+  const str = (b) => { const i = b.indexOf(0); return b.subarray(0, i < 0 ? b.length : i).toString(); };
+  const oct = (b) => parseInt(str(b).trim() || "0", 8);
+  const readAt = (fd, buf, pos) => {
+    let got = 0;
+    while (got < buf.length) {
+      const n = fs.readSync(fd, buf, got, buf.length - got, pos + got);
+      if (n === 0) break;
+      got += n;
+    }
+    return got;
+  };
+  const fd = fs.openSync(file, "r");
+  try {
+    const hdr = Buffer.alloc(512);
+    let longName = null, longLink = null, pax = {};
+    for (let off = 0;;) {
+      if (readAt(fd, hdr, off) !== 512) break;
+      if (hdr.every((x) => x === 0)) break;
+      const size = oct(hdr.subarray(124, 136));
+      const type = String.fromCharCode(hdr[156] || 48);
+      const body = Buffer.alloc(size);
+      readAt(fd, body, off + 512);
+      off += 512 + Math.ceil(size / 512) * 512;
+      if (type === "L") { longName = str(body); continue; }
+      if (type === "K") { longLink = str(body); continue; }
+      if (type === "x") {
+        pax = {};
+        // 长度是字节数：在 Buffer 上往前走，切出一条再按 UTF-8 解 —— 按字符走，中文路径会把后面的换行带进名字（#104 05-006）
+        for (let i = 0; i < body.length;) {
+          const sp = body.indexOf(0x20, i), len = parseInt(body.toString("latin1", i, sp), 10);
+          if (sp < 0 || !(len > sp - i + 1) || i + len > body.length) throw new Error("tar 损坏：pax 记录格式不对");
+          const kv = body.toString("utf8", sp + 1, i + len - 1), eq = kv.indexOf("=");
+          pax[kv.slice(0, eq)] = kv.slice(eq + 1); i += len;
+        }
+        continue;
+      }
+      if (type === "g") continue;
+      const prefix = str(hdr.subarray(345, 500));
+      let name = pax.path || longName || (prefix ? prefix + "/" : "") + str(hdr.subarray(0, 100));
+      let link = pax.linkpath || longLink || str(hdr.subarray(157, 257));
+      yield { name, link, type, mode: oct(hdr.subarray(100, 108)), mtime: oct(hdr.subarray(136, 148)), data: body };
+      longName = longLink = null; pax = {};
+    }
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -702,8 +820,10 @@ if (cmd === "ldso") {
     if (sha256(raw) !== vrec.sha256) throw new Error(`${vso} 的 sha256 与 ld.json 不符`);
     console.log(`  用仓库里存的 ld.so（glibc ${rec.version}）`);
   }
+  const fromVendored = !!raw;
   if (!raw) raw = await ldFromDeb(rec);
-  if (vdir && !(vrec && vrec.version === rec.version && vrec.deb === rec.sha256)) {
+  // 没用上仓库里那份就补回去：钉了新工具包（ld.json 对不上），或 ld.json 还在、ld.so 本身被删了（以前这种情况每次都联网下，也不补）
+  if (vdir && !fromVendored) {
     fs.mkdirSync(vdir, { recursive: true });
     fs.writeFileSync(vso, raw);
     fs.writeFileSync(vjson, JSON.stringify({ version: rec.version, deb: rec.sha256, sha256: sha256(raw) }, null, 2) + "\n");
@@ -716,7 +836,148 @@ if (cmd === "ldso") {
   console.log(`✓ ${out}  glibc ${rec.version} · ${buf.length} 字节 · 前缀改写 ${n} 处 · sha256 ${sha256(buf)}`);
   process.exit(0);
 }
-async function ldFromDeb(rec) {
+// gwpin：网关和 claude 执行链上来自工具包的文件（node 及它要的库、termux-exec 的预加载库、glibc 的 ld.so 和 claude 要的库）
+// 装好后应有的 sha256，build.sh 打进 APK（assets/gwpin.json）。应用起网关前按它核、把这些文件拷一份到
+// files/gw/（usr 外面：pkg 升级、工具包更新都碰不到），网关只从那里加载（安全 4 第 2 层，GwRuntime.java）。
+// 来源是钉住那一版工具包的基础模块包（已按目标包名改好前缀）：APK 钉的 devkit-pin.json → modules.json 的 sha256 → 基础模块包的 sha256，一路核下来。
+// （Termux 仓库池里的旧 deb 会被删，不能从 deb 现算：nodejs 26.12.1 在 11-05 已经取不到了）
+// 要哪些库不写死：从 node 的 DT_NEEDED 起逐个找，找不到又不是系统库就报错
+//   node devkit.mjs gwpin --pin <devkit-pin.json> [--target 包名] [--out 文件] [--vendored 目录]
+// --target 和钉的工具包不是同一个包名时（开发版 cc.codrdev 用正式版的工具包），按同样的等长替换改一遍前缀再算
+const BIONIC_SYS = new Set(["libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so"]);
+// claude（Bun，glibc）要的：版本号写在 soname 里、多年不变，直接列
+const CLAUDE_GLIBC = ["ld-linux-aarch64.so.1", "libc.so.6", "librt.so.1", "libpthread.so.0", "libdl.so.2", "libm.so.6"];
+// 网关的库运行时按不带版本的名字 dlopen 的：libcrypto 初始化时 COMP_zlib 开 "libz.so"（strace 实测 11-05）。
+// files/gw 里没有就落到 RUNPATH 的 $PREFIX/lib，等于从 pkg 管的目录加载代码
+const GW_DLOPEN = ["libz.so"];
+/** ELF64 小端的 DT_NEEDED 列表 */
+function elfNeeded(b) {
+  if (b.length < 64 || b.readUInt32BE(0) !== 0x7f454c46 || b[4] !== 2) return [];
+  const phoff = Number(b.readBigUInt64LE(32)), phsz = b.readUInt16LE(54), phn = b.readUInt16LE(56);
+  const loads = []; let dyn = null;
+  for (let i = 0; i < phn; i++) {
+    const o = phoff + i * phsz, type = b.readUInt32LE(o);
+    const off = Number(b.readBigUInt64LE(o + 8)), va = Number(b.readBigUInt64LE(o + 16)), fsz = Number(b.readBigUInt64LE(o + 32));
+    if (type === 1) loads.push({ off, va, fsz });
+    if (type === 2) dyn = { off, fsz };
+  }
+  if (!dyn) return [];
+  const v2o = (va) => { const l = loads.find((x) => va >= x.va && va < x.va + x.fsz); return l ? va - l.va + l.off : -1; };
+  let strtab = -1; const need = [];
+  for (let o = dyn.off; o + 16 <= dyn.off + dyn.fsz; o += 16) {
+    const tag = Number(b.readBigInt64LE(o)), val = Number(b.readBigUInt64LE(o + 8));
+    if (tag === 0) break;
+    if (tag === 5) strtab = v2o(val);
+    if (tag === 1) need.push(val);
+  }
+  if (strtab < 0) return [];
+  return need.map((x) => { const st = strtab + x; return b.toString("utf8", st, b.indexOf(0, st)); });
+}
+/** ELF64 小端的 DT_SONAME（tag = 14），供 devkit.lock.json 记录共享库 ABI 基线 */
+function elfSoname(b) {
+  if (b.length < 64 || b.readUInt32BE(0) !== 0x7f454c46 || b[4] !== 2 || b[5] !== 1) return null;
+  const phoff = Number(b.readBigUInt64LE(32)), phsz = b.readUInt16LE(54), phn = b.readUInt16LE(56);
+  const loads = []; let dyn = null;
+  for (let i = 0; i < phn; i++) {
+    const o = phoff + i * phsz, type = b.readUInt32LE(o);
+    const off = Number(b.readBigUInt64LE(o + 8)), va = Number(b.readBigUInt64LE(o + 16)), fsz = Number(b.readBigUInt64LE(o + 32));
+    if (type === 1) loads.push({ off, va, fsz });
+    if (type === 2) dyn = { off, fsz };
+  }
+  if (!dyn) return null;
+  const v2o = (va) => { const l = loads.find((x) => va >= x.va && va < x.va + x.fsz); return l ? va - l.va + l.off : -1; };
+  let strtab = -1, soname = -1;
+  for (let o = dyn.off; o + 16 <= dyn.off + dyn.fsz; o += 16) {
+    const tag = Number(b.readBigInt64LE(o)), val = Number(b.readBigUInt64LE(o + 8));
+    if (tag === 0) break;
+    if (tag === 5) strtab = v2o(val);
+    if (tag === 14) soname = val;
+  }
+  if (strtab < 0 || soname < 0 || strtab + soname >= b.length) return null;
+  const end = b.indexOf(0, strtab + soname);
+  return end > strtab + soname ? b.toString("utf8", strtab + soname, end) : null;
+}
+if (cmd === "gwpin") {
+  const pinFile = opt("pin") || (() => { throw new Error("--pin <devkit-pin.json> 必填"); })();
+  const pinRaw = fs.readFileSync(pinFile), pin = JSON.parse(pinRaw.toString("utf8"));
+  const target = opt("target", pin.target);
+  const out = opt("out", path.join(OUT, `gwpin-${target}.json`));
+  const vdir = opt("vendored"), vfile = vdir && path.join(vdir, `gwpin-${target}.json`);
+  const key = `gwpin3:${pin.tag}:${pin.modules && pin.modules.sha256}`;   // 前缀是算法版本：收哪些文件的规则改了就换，仓库里存的旧结果自动作废
+  if (vfile && fs.existsSync(vfile)) {
+    const v = JSON.parse(fs.readFileSync(vfile, "utf8"));
+    if (v.key === key && v.target === target) {
+      fs.mkdirSync(path.dirname(out), { recursive: true }); fs.copyFileSync(vfile, out);
+      console.log(`  用仓库里存的 ${path.basename(vfile)}`); process.exit(0);
+    }
+  }
+  if (!pin.modules || !/^[0-9a-f]{64}$/.test(pin.modules.sha256 || "")) throw new Error("devkit-pin.json 里没有 modules.json 的 sha256");
+  fs.mkdirSync(CACHE, { recursive: true });
+  const grab = (name, sha, local = name) => {
+    const dest = path.join(CACHE, local);
+    if (fs.existsSync(dest) && sha256(fs.readFileSync(dest)) === sha) return fs.readFileSync(dest);
+    execFileSync("curl", ["-fsSL", "--retry", "3", "-o", dest + ".part", pin.base + name], { stdio: "inherit" });
+    const b = fs.readFileSync(dest + ".part");
+    if (sha256(b) !== sha) { fs.rmSync(dest + ".part", { force: true }); throw new Error(`${name} 的 sha256 ${sha256(b)} 与钉的 ${sha} 不符`); }
+    fs.renameSync(dest + ".part", dest);
+    return b;
+  };
+  const mods = JSON.parse(grab("modules.json", pin.modules.sha256, `modules-${pin.tag}.json`).toString("utf8"));
+  const base = (mods.modules || []).find((m) => m.kind === "base");
+  if (!base || !base.gz || !/^[0-9a-f]{64}$/.test(base.gz.sha256 || "")) throw new Error("modules.json 里没有基础模块的 gz");
+  const gz = grab(base.gz.file, base.gz.sha256);
+  const files = new Map();
+  const A = Buffer.from(`/data/data/${pin.target}/`), B = Buffer.from(`/data/data/${target}/`);
+  if (A.length !== B.length) throw new Error(`目标包名须与 ${pin.target} 等长`);
+  const swap = (buf) => { if (target === pin.target) return buf; const o = Buffer.from(buf); for (let i = o.indexOf(A); i >= 0; i = o.indexOf(A, i + A.length)) B.copy(o, i); return o; };
+  for (const e of readTar(zlib.gunzipSync(gz))) {
+    const n = e.name.replace(/^\.\//, "");
+    if (!n.startsWith("usr/")) continue;
+    if (e.type === "0") files.set(n.slice(4), { data: swap(e.data) });
+    else if (e.type === "2") files.set(n.slice(4), { link: e.link });
+  }
+  const real = (r) => {
+    for (let hop = 0; hop < 8; hop++) {
+      const f = files.get(r);
+      if (!f) return null;
+      if (!f.link) return r;
+      if (f.link.startsWith("/")) return null;      // 基础包里的软链都是相对的；绝对的不认
+      r = path.posix.normalize(path.posix.join(path.posix.dirname(r), f.link));
+    }
+    return null;
+  };
+  const entry = (r) => { const x = real(r); return x ? { src: x, sha256: sha256(files.get(x).data) } : null; };
+  const must = (r, why) => entry(r) || (() => { throw new Error(`基础模块里没有 ${r}（${why}）`); })();
+  const gw = { node: must("bin/node", "网关"), "libtermux-exec-linker-ld-preload.so": must("lib/libtermux-exec-linker-ld-preload.so", "经加载器时网关的预加载") };
+  const queue = ["node", "libtermux-exec-linker-ld-preload.so"], seen = new Set();
+  while (queue.length) {
+    const k = queue.shift();
+    for (const n of elfNeeded(files.get(gw[k].src).data)) {
+      if (seen.has(n)) continue; seen.add(n);
+      const e = entry("lib/" + n);
+      if (!e) { if (BIONIC_SYS.has(n)) continue; throw new Error(`${k} 要的 ${n} 在基础模块的 lib/ 里没有`); }
+      gw[n] = e; queue.push(n);
+    }
+  }
+  for (const n of GW_DLOPEN) gw[n] = must("lib/" + n, "网关的库运行时 dlopen");
+  // glibc：claude 直接要的之外，glibc 自己还会按需 dlopen（libnss_*、libresolv…），--library-path 只给受保护的那份，
+  // 所以 glibc/lib 顶层所有 ELF 共享库（连软链的名字）都收进来，约 5 MB
+  const glibc = {};
+  for (const n of CLAUDE_GLIBC) glibc[n] = must("glibc/lib/" + n, "claude");
+  for (const r of files.keys()) {
+    const m = /^glibc\/lib\/([^/]+\.so(?:\.[\d.]+)?)$/.exec(r);
+    if (!m || glibc[m[1]]) continue;
+    const e = entry(r);
+    if (e && files.get(e.src).data.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) glibc[m[1]] = e;
+  }
+  const text = JSON.stringify({ target, key, gw, glibc }, null, 1) + "\n";
+  fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, text);
+  if (vfile) { fs.mkdirSync(vdir, { recursive: true }); fs.writeFileSync(vfile, text); console.log(`  ⚠ 已更新 ${vfile}，记得提交`); }
+  console.log(`✓ ${out}  网关 ${Object.keys(gw).length} 个文件 · glibc ${Object.keys(glibc).length} 个`);
+  process.exit(0);
+}
+async function ldFromDeb(rec) { return ldFile(await ldDeb(rec)); }
+async function ldDeb(rec) {
   let deb;
   try { deb = await fetchDeb({ ...rec, repo: REPOS.find((r) => (r.name || "main") === rec.repo) || REPOS[0] }); }
   catch (e) {
@@ -727,6 +988,9 @@ async function ldFromDeb(rec) {
       (err, out) => err ? rej(err) : res(out)));
     if (sha256(deb) !== rec.sha256) throw new Error(`Release 上的 glibc.deb sha256 ${sha256(deb)} 与锁文件 ${rec.sha256} 不符`);
   }
+  return deb;
+}
+async function ldFile(deb) {
   const dir = TERMUX.slice(1) + "files/usr/glibc/lib/";
   const ents = [...readTar(await dataTar(deb))];
   let name = "ld-linux-aarch64.so.1", e;
@@ -782,6 +1046,9 @@ if (cmd === "resolve" || (COMP && args.includes("--dry"))) {
   for (const n of names) { const p = idx.pkgs.get(n); console.log(`  ${n.padEnd(28)} ${p.version.padEnd(18)} ${mb(p.isize)}`); }
   process.exit(0);
 }
+
+const GO_OVERLAY = (cmd === "build" || cmd === "component") && names.includes("golang")
+  ? loadGoOverlay(opt("go-overlay"), idx.pkgs.get("golang"), path.join(HERE, "go-android-loader.patch")) : null;
 
 // ── 模块划分（见 devkit.json 的 modules）────────────────────────────────
 // 基础模块的闭包先算；其余模块只要超出基础的那部分。被两个以上模块用到、又不小于 sharedMinMB 的包
@@ -876,7 +1143,8 @@ if (cmd === "modules") {
   if (args.includes("--build")) for (const b of plan.blocks) {
     console.log(`\n━━ ${b.id}（${b.kind}，${b.packages.length} 包）`);
     execFileSync(process.execPath, [new URL(import.meta.url).pathname, "build", "--block", b.id, "--plan", planFile,
-      "--target", target, "--out", OUT, "--cache", CACHE], { stdio: "inherit" });
+      "--target", target, "--out", OUT, "--cache", CACHE,
+      ...(opt("go-overlay") ? ["--go-overlay", path.resolve(opt("go-overlay"))] : [])], { stdio: "inherit" });
   }
   // 合并：跨块同一路径内容必须相同（共用小包是同一份文件）；alternatives 同组不能两块各给一个
   const owner = new Map(), alt = new Map(), bad = [];
@@ -901,16 +1169,19 @@ if (cmd === "modules") {
   const mj = {
     // format：modules.json 自身的格式版本；compat 同 devkit.lock.json（外壳接口版本）
     format: 1, compat: 1, target, snapshot: plan.snapshot, base: plan.base, built: new Date().toISOString(),
-    modules: locks.map((l) => ({
-      id: l.id, kind: l.kind, required: !!(def[l.id] || {}).required, deps: l.deps, users: l.users || [],
-      full: (def[l.id] || {}).full !== false,   // false：整包里没有它，整包用户升级时不当成已装
-      name: (def[l.id] || {}).name || { zh: "共享运行库", en: "Shared libraries" },
-      desc: (def[l.id] || {}).desc || { zh: `被 ${l.users.join("、")} 共用的大库，没有模块用到时自动卸载。`, en: `Large library shared by ${l.users.join(", ")}; removed automatically when no module needs it.` },
-      uses: (def[l.id] || {}).uses || [], dir: l.dir,
-      gz: l.gz, tar: { bytes: l.tar.bytes, sha256: l.tar.sha256 }, installed: l.installed, files: l.files,
-      commands: l.commands, key: ((def[l.id] || {}).key || []).filter((c) => l.commands.includes(c)), firstRun: l.firstRun,
-      packages: l.packages.map((p) => ({ name: p.name, version: p.version, source: p.source })),
-    })),
+    modules: locks.map((l) => {
+      const sharedTag = l.kind === "shared" && l.id.startsWith("lib-") && l.id.length > 4 ? l.id.slice(4) : "";
+      return {
+        id: l.id, kind: l.kind, required: !!(def[l.id] || {}).required, deps: l.deps, users: l.users || [],
+        full: (def[l.id] || {}).full !== false,   // false：整包里没有它，整包用户升级时不当成已装
+        name: (def[l.id] || {}).name || (sharedTag ? { zh: `共享运行库（${sharedTag}）`, en: `Shared libraries (${sharedTag})` } : { zh: "共享运行库", en: "Shared libraries" }),
+        desc: (def[l.id] || {}).desc || { zh: `被 ${l.users.join("、")} 共用的大库，没有模块用到时自动卸载。`, en: `Large library shared by ${l.users.join(", ")}; removed automatically when no module needs it.` },
+        uses: (def[l.id] || {}).uses || [], dir: l.dir,
+        gz: l.gz, tar: { bytes: l.tar.bytes, sha256: l.tar.sha256 }, installed: l.installed, files: l.files,
+        commands: l.commands, key: ((def[l.id] || {}).key || []).filter((c) => l.commands.includes(c)), firstRun: l.firstRun,
+        packages: l.packages.map((p) => ({ name: p.name, version: p.version, source: p.source })),
+      };
+    }),
   };
   fs.writeFileSync(path.join(OUT, "modules.json"), JSON.stringify(mj, null, 2));
   console.log(`\n✓ modules.json：${mj.modules.length} 块，下载合计 ${mb(mj.modules.reduce((s, m) => s + m.gz.bytes, 0))}，共 ${owner.size} 个文件路径，跨块无冲突`);
@@ -946,6 +1217,7 @@ if (cmd === "build" || cmd === "component") {
     return twAdd(e);
   };
   const lock = [], seenDirs = new Set();
+  const abiSonames = {};           // 包名 → 该包放进 lib/ 或 glibc/lib/ 的共享库 DT_SONAME 列表（供 abi-check 与市场验证继承）
   const alts = new Map();          // 组名 → 优先级最高的那组链接
   const firstRun = [];             // 除 alternatives 外仍要在设备上跑的 postinst
   let patchedFiles = 0, patchedHits = 0, t0 = Date.now();
@@ -955,53 +1227,100 @@ if (cmd === "build" || cmd === "component") {
     const p = idx.pkgs.get(n);
     process.stdout.write(`  [${String(i + 1).padStart(3)}/${names.length}] ${n.padEnd(26)} ${p.version.padEnd(16)}`);
     const deb = await fetchDeb(p);
-    const tar = await dataTar(deb);
-    const sc = await controlScripts(deb);
-    if (sc.postinst) {
-      for (const a of parseAlternatives(sc.postinst)) {
-        const cur = alts.get(a.group);
-        if (!cur || a.prio > cur.prio) alts.set(a.group, { ...a, pkg: n });
+    // 解到临时文件再逐个条目读：ghc 的 data.tar.xz 解开约 2.9 GB，不能再整包进内存
+    const tmpTar = path.join(OUT, `.data-${n.replace(/[^A-Za-z0-9.+~-]/g, "_")}.tar`);
+    try {
+      await dataTarToFile(deb, tmpTar);
+      const sc = await controlScripts(deb);
+      if (sc.postinst) {
+        for (const a of parseAlternatives(sc.postinst)) {
+          const cur = alts.get(a.group);
+          if (!cur || a.prio > cur.prio) alts.set(a.group, { ...a, pkg: n });
+        }
+        // 只有 alternatives 的脚本不用再跑；其余的原样保留（前缀已等长改写）
+        const rest = sc.postinst.replace(/# Automatically added by termux_step_create_alternatives[\s\S]*?# End automatically added section/g, "")
+          .split("\n").filter((l) => l.trim() && !l.startsWith("#!") && !/^\s*exit 0\s*$/.test(l));
+        if (rest.length) firstRun.push({ pkg: n, script: R.swap(Buffer.from(sc.postinst))[0].toString() });
       }
-      // 只有 alternatives 的脚本不用再跑；其余的原样保留（前缀已等长改写）
-      const rest = sc.postinst.replace(/# Automatically added by termux_step_create_alternatives[\s\S]*?# End automatically added section/g, "")
-        .split("\n").filter((l) => l.trim() && !l.startsWith("#!") && !/^\s*exit 0\s*$/.test(l));
-      if (rest.length) firstRun.push({ pkg: n, script: R.swap(Buffer.from(sc.postinst))[0].toString() });
-    }
-    let files = 0, hit = 0;
-    const listing = [];          // dpkg 风格的文件清单，见下
-    for (const e of readTar(tar)) {
-      const name = R.pathOf(e.name);
-      if (!name) continue;
-      const clean = name.replace(/\/$/, "");
-      if (!clean) continue;
-      if (DROP.has(clean)) continue;
-      listing.push("/" + R.to.replace(/^\//, "") + "files/" + clean);
-      if (e.type === "5") {
-        if (seenDirs.has(clean)) continue;
-        seenDirs.add(clean);
-        tw.add({ name: clean + "/", type: "5", mode: e.mode || 0o755, mtime: e.mtime });
-        continue;
+      let files = 0, hit = 0;
+      const pkgSonames = new Set();
+      const listing = [];          // dpkg 风格的文件清单，见下
+      for (const e of readTarFile(tmpTar)) {
+        const name = R.pathOf(e.name);
+        if (!name) continue;
+        const clean = name.replace(/\/$/, "");
+        if (!clean) continue;
+        if (DROP.has(clean)) continue;
+        listing.push("/" + R.to.replace(/^\//, "") + "files/" + clean);
+        if (e.type === "5") {
+          if (seenDirs.has(clean)) continue;
+          seenDirs.add(clean);
+          tw.add({ name: clean + "/", type: "5", mode: e.mode || 0o755, mtime: e.mtime });
+          continue;
+        }
+        if (e.type === "2") { tw.add({ name: clean, type: "2", mode: 0o777, mtime: e.mtime, link: R.swap(Buffer.from(e.link))[0].toString() }); continue; }
+        if (e.type === "1") { tw.add({ name: clean, type: "1", mode: e.mode, mtime: e.mtime, link: R.pathOf(e.link) || e.link }); continue; }
+        if (e.type !== "0" && e.type !== "7") continue;
+        let input = e.data;
+        if (n === "golang") input = GO_OVERLAY.replace(clean, input);
+        // 带签名的 phar（文件尾有 GBMB 签名魔数，composer 就是）：动任何字节 PHP 都会以「签名不符」拒跑
+        // （首发 php 模块真机实测抓到）。可执行 CLI phar（带 shebang、非 .phar 扩展名）原样放成 .phar 并写绝对路径包装脚本；
+        // 库类 .phar（被 PHP require 加载的）原样保留、跳过前缀替换以免破坏签名。
+        if (e.data.length > 32 && e.data.subarray(-4).toString("latin1") === "GBMB") {   // phar 布局：[签名][4 字节算法][GBMB]
+          const isCli = e.data[0] === 0x23 && e.data[1] === 0x21 &&
+            (/^usr\/bin\//.test(clean) || ((e.mode || 0) & 0o111) !== 0) && !clean.endsWith(".phar");
+          if (isCli) {
+            tw.add({ name: clean + ".phar", type: "0", mode: 0o755, mtime: e.mtime, data: e.data });
+            listing.push("/" + R.to.replace(/^\//, "") + "files/" + clean + ".phar");
+            tw.add({
+              name: clean, type: "0", mode: 0o755, mtime: e.mtime,
+              data: Buffer.from(
+                "#!" + R.to + "files/usr/bin/sh\n" +
+                "PHP=\"" + R.to + "files/usr/bin/php\"\n" +
+                "PHAR=\"" + R.to + "files/usr/" + clean.replace(/^usr\//, "") + ".phar\"\n" +
+                "if [ \"$CCAPP_EXEC\" = \"loader\" ] && [ -z \"$LD_PRELOAD\" ] && [ -e /system/bin/linker64 ]; then\n" +
+                "  exec /system/bin/linker64 \"$PHP\" \"$PHAR\" \"$@\"\n" +
+                "fi\n" +
+                "exec \"$PHP\" \"$PHAR\" \"$@\"\n"
+              ),
+            });
+            files += 2;
+          } else {
+            tw.add({ name: clean, type: "0", mode: e.mode, mtime: e.mtime, data: e.data });
+            files++;
+          }
+          continue;
+        }
+        // zip 类归档要下潜到压缩条目内部再改一遍，flat 替换在里面找不到模式
+        const [data, k] = looksLikeZip(clean) ? rewriteZip(input, R.swap) : R.swap(input);
+        if (k) { hit += k; patchedFiles++; }
+        if (/\/ensurepip\/__init__\.py$/.test(clean)) ensurepipVer = (/^_PIP_VERSION = "([^"]+)"/m.exec(data.toString("utf8")) || [])[1] || null;
+        if (!COMP && !BLOCK && /^usr\/(?:glibc\/)?lib\/[^/]+\.so(?:\.[\d.]+)?$/.test(clean)) {
+          const sn = elfSoname(data);
+          if (sn) pkgSonames.add(sn);
+        }
+        tw.add({ name: clean, type: "0", mode: e.mode, mtime: e.mtime, data });
+        files++;
       }
-      if (e.type === "2") { tw.add({ name: clean, type: "2", mode: 0o777, mtime: e.mtime, link: R.swap(Buffer.from(e.link))[0].toString() }); continue; }
-      if (e.type === "1") { tw.add({ name: clean, type: "1", mode: e.mode, mtime: e.mtime, link: R.pathOf(e.link) || e.link }); continue; }
-      if (e.type !== "0" && e.type !== "7") continue;
-      // zip 类归档要下潜到压缩条目内部再改一遍，flat 替换在里面找不到模式
-      const [data, k] = looksLikeZip(clean) ? rewriteZip(e.data, R.swap) : R.swap(e.data);
-      if (k) { hit += k; patchedFiles++; }
-      if (/\/ensurepip\/__init__\.py$/.test(clean)) ensurepipVer = (/^_PIP_VERSION = "([^"]+)"/m.exec(data.toString("utf8")) || [])[1] || null;
-      tw.add({ name: clean, type: "0", mode: e.mode, mtime: e.mtime, data });
-      files++;
+      if (n === "golang") {
+        GO_OVERLAY.finish();
+        console.log(`\n  Go overlay 已替换 ${GO_OVERLAY.count} 个文件（runtime argv 修正 + EACCES loader 回退）`);
+      }
+      if (pkgSonames.size) abiSonames[n] = [...pkgSonames].sort();
+      patchedHits += hit;
+      // var/lib/dpkg/info/<包>.list：我们不带 dpkg，但有的 postinst 拿它判断"某个包装没装"。
+      // 实测：python 的 postinst 看不到 python-pip.list，就认定 pip 是旧版残留，把刚解出来的 pip 整个删掉。
+      tw.add({ name: `usr/var/lib/dpkg/info/${n}.list`, type: "0", mode: 0o644, mtime: 0, data: Buffer.from(listing.join("\n") + "\n") });
+      lock.push({
+        name: n, repo: p.repo.name || "main", version: p.version, license: p.license || "-", source: p.source, file: p.file, sha256: p.sha256, size: p.size,
+        homepage: p.homepage,
+        recipe: `https://github.com/termux/termux-packages/tree/master/packages/${p.source}`,
+        ...(n === "golang" ? { rebuild: GO_OVERLAY.info } : {}),
+      });
+      console.log(` ${String(files).padStart(5)} 文件  改写 ${hit}`);
+    } finally {
+      fs.rmSync(tmpTar, { force: true });
     }
-    patchedHits += hit;
-    // var/lib/dpkg/info/<包>.list：我们不带 dpkg，但有的 postinst 拿它判断"某个包装没装"。
-    // 实测：python 的 postinst 看不到 python-pip.list，就认定 pip 是旧版残留，把刚解出来的 pip 整个删掉。
-    tw.add({ name: `usr/var/lib/dpkg/info/${n}.list`, type: "0", mode: 0o644, mtime: 0, data: Buffer.from(listing.join("\n") + "\n") });
-    lock.push({
-      name: n, repo: p.repo.name || "main", version: p.version, source: p.source, file: p.file, sha256: p.sha256, size: p.size,
-      homepage: p.homepage,
-      recipe: `https://github.com/termux/termux-packages/tree/master/packages/${p.source}`,
-    });
-    console.log(` ${String(files).padStart(5)} 文件  改写 ${hit}`);
   }
   // alternatives → 绝对路径软链（跟 update-alternatives 的结果一致，省掉它的数据库）
   const usrOf = (p) => R.pathOf(p.replace(/^\//, ""));
@@ -1023,6 +1342,25 @@ if (cmd === "build" || cmd === "component") {
   // 替身：pkg/apt 这类在这里用不了的命令，换成说明为什么、该怎么办的小脚本
   for (const [p, text] of Object.entries(EXTRAS ? MAN.stubs || {} : {})) {
     tw.add({ name: p, type: "0", mode: 0o755, mtime: 0, data: Buffer.from("#!" + R.to + "files/usr/bin/sh\n" + text.replace(/\n?$/, "\n")) });
+  }
+  // 登录 shell 默认时区（#208）：Java 在 Android 上不设 TZ 时默认 GMT；从 getprop 取系统时区，不覆盖用户显式设置的 TZ
+  if (EXTRAS) {
+    if (!seenDirs.has("usr/etc")) { seenDirs.add("usr/etc"); tw.add({ name: "usr/etc/", type: "5", mode: 0o755, mtime: 0 }); }
+    if (!seenDirs.has("usr/etc/profile.d")) { seenDirs.add("usr/etc/profile.d"); tw.add({ name: "usr/etc/profile.d/", type: "5", mode: 0o755, mtime: 0 }); }
+    tw.add({
+      name: "usr/etc/profile.d/cccodroid-tz.sh",
+      type: "0",
+      mode: 0o644,
+      mtime: 0,
+      data: Buffer.from(
+        "# Default TZ from Android system property unless user already set TZ (#208)\n" +
+        'if [ -z "${TZ:-}" ] && [ -x /system/bin/getprop ]; then\n' +
+        '  _cc_tz=$(/system/bin/getprop persist.sys.timezone 2>/dev/null)\n' +
+        '  [ -n "$_cc_tz" ] && export TZ="$_cc_tz"\n' +
+        "  unset _cc_tz\n" +
+        "fi\n"
+      ),
+    });
   }
   // 仓库之外的上游原件（如 ensurepip 的 pip wheel）：下载、核对哈希、原样放进去
   // mode 可给（如 755 的可执行文件），source 只是记账用（默认 pypi），和解包体积也会算进 installed
@@ -1076,8 +1414,9 @@ if (cmd === "build" || cmd === "component") {
   // 典型用途：matplotlib 的 postinst 会现场 `pip install matplotlib` 去 PyPI 拉 cycler / six 这些 ——
   // 不钉版本、离线就装坏、拉下来的文件也不进组件记录（卸载删不掉）。打进组件后 pip 判定已满足，不再联网。
   // console_scripts 照 pip 的样子生成入口脚本；.data/ 下只认 purelib / platlib / scripts / data。
-  if (COMP && COMP.pip) {
-    const pyv = (BASE.packages.find((p) => p.name === "python") || {}).version;
+  const PIP_SPEC = COMP ? COMP.pip : EXTRAS ? MAN.pip : null;
+  if (PIP_SPEC) {
+    const pyv = COMP ? (BASE.packages.find((p) => p.name === "python") || {}).version : (idx.pkgs.get("python") || {}).version;
     if (!pyv) throw new Error("pip：底座里没有 python");
     const sp = `usr/lib/python${pyv.match(/^\d+\.\d+/)[0]}/site-packages`;
     const py = R.to + "files/usr/bin/python3";
@@ -1087,7 +1426,7 @@ if (cmd === "build" || cmd === "component") {
       dir(name); tw.add({ name, type: "0", mode, mtime: 0, data }); fetchedBytes += data.length;
     };
     fs.mkdirSync(CACHE, { recursive: true });
-    for (const w of COMP.pip.wheels) {
+    for (const w of PIP_SPEC.wheels) {
       const file = decodeURIComponent(w.url.split("/").pop());
       const dest = path.join(CACHE, file);
       let b = fs.existsSync(dest) ? fs.readFileSync(dest) : null;
@@ -1126,7 +1465,7 @@ if (cmd === "build" || cmd === "component") {
         const top = m[3].split(".")[0];
         put(`usr/bin/${m[1]}`, Buffer.from(`#!${py}\nimport re\nimport sys\nfrom ${m[2]} import ${top}\nif __name__ == "__main__":\n    sys.argv[0] = re.sub(r"(-script\\.pyw|\\.exe)?$", "", sys.argv[0])\n    sys.exit(${m[3]}())\n`), 0o755);
       }
-      lock.push({ name: dist.replace(/_/g, "-").toLowerCase(), version: ver, source: "pypi", homepage: `https://pypi.org/project/${dist}/`, recipe: "-", file: w.url, sha256: w.sha256, size: b.length, why: COMP.pip.why });
+      lock.push({ name: dist.replace(/_/g, "-").toLowerCase(), version: ver, source: "pypi", homepage: `https://pypi.org/project/${dist}/`, recipe: "-", file: w.url, sha256: w.sha256, size: b.length, why: PIP_SPEC.why });
       console.log(`  pip：${file}  ${n} 个文件`);
     }
   }
@@ -1135,41 +1474,44 @@ if (cmd === "build" || cmd === "component") {
   // 装出来的包若声明了不支持 android / arm64（npm 太老、忽略了 --os/--cpu 时会这样），直接失败，别打出一个装不了的包
   if (COMP && COMP.npm) {
     const w = fs.mkdtempSync(path.join(OUT, "npm-"));
-    for (const f of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(COMP_BASE, f), path.join(w, f));
-    console.log("  npm ci（android/arm64）…");
-    execFileSync("npm", ["ci", "--os=android", "--cpu=arm64", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund"], { cwd: w, stdio: "inherit" });
-    const plock = JSON.parse(fs.readFileSync(path.join(w, "package-lock.json"), "utf8")).packages || {};
-    const nm = path.join(w, "node_modules");
-    let nfiles = 0;
-    const add = (abs, rel) => {
-      const st = fs.lstatSync(abs), name = `${COMP.npm.dir}/node_modules/${rel}`;
-      if (st.isSymbolicLink()) {
-        const t = fs.readlinkSync(abs);
-        // .bin 里的入口是相对软链；指出 node_modules 的一律不要
-        if (path.isAbsolute(t) || path.relative(nm, path.resolve(path.dirname(abs), t)).startsWith("..")) throw new Error("npm 软链指出了 node_modules: " + rel + " → " + t);
-        tw.add({ name, type: "2", mode: 0o777, mtime: 0, link: t });
-      } else if (st.isDirectory()) {
-        tw.add({ name: name + "/", type: "5", mode: 0o755, mtime: 0 });
-        for (const e of fs.readdirSync(abs).sort()) add(path.join(abs, e), rel + "/" + e);
-      } else if (st.isFile()) {
-        const data = fs.readFileSync(abs);
-        tw.add({ name, type: "0", mode: st.mode & 0o111 ? 0o755 : 0o644, mtime: 0, data });
-        fetchedBytes += data.length; nfiles++;
+    try {
+      for (const f of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(COMP_BASE, f), path.join(w, f));
+      console.log("  npm ci（android/arm64）…");
+      execFileSync("npm", ["ci", "--os=android", "--cpu=arm64", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund"], { cwd: w, stdio: "inherit" });
+      const plock = JSON.parse(fs.readFileSync(path.join(w, "package-lock.json"), "utf8")).packages || {};
+      const nm = path.join(w, "node_modules");
+      let nfiles = 0;
+      const add = (abs, rel) => {
+        const st = fs.lstatSync(abs), name = `${COMP.npm.dir}/node_modules/${rel}`;
+        if (st.isSymbolicLink()) {
+          const t = fs.readlinkSync(abs);
+          // .bin 里的入口是相对软链；指出 node_modules 的一律不要
+          if (path.isAbsolute(t) || path.relative(nm, path.resolve(path.dirname(abs), t)).startsWith("..")) throw new Error("npm 软链指出了 node_modules: " + rel + " → " + t);
+          tw.add({ name, type: "2", mode: 0o777, mtime: 0, link: t });
+        } else if (st.isDirectory()) {
+          tw.add({ name: name + "/", type: "5", mode: 0o755, mtime: 0 });
+          for (const e of fs.readdirSync(abs).sort()) add(path.join(abs, e), rel + "/" + e);
+        } else if (st.isFile()) {
+          const data = fs.readFileSync(abs);
+          tw.add({ name, type: "0", mode: st.mode & 0o111 ? 0o755 : 0o644, mtime: 0, data });
+          fetchedBytes += data.length; nfiles++;
+        }
+      };
+      tw.add({ name: `${COMP.npm.dir}/`, type: "5", mode: 0o755, mtime: 0 });
+      tw.add({ name: `${COMP.npm.dir}/node_modules/`, type: "5", mode: 0o755, mtime: 0 });
+      for (const e of fs.readdirSync(nm).sort()) if (e !== ".package-lock.json") add(path.join(nm, e), e);
+      for (const [k, p] of Object.entries(plock)) {
+        if (!k || !fs.existsSync(path.join(w, k, "package.json"))) continue;       // 别的平台的可选依赖：没装
+        const pj = JSON.parse(fs.readFileSync(path.join(w, k, "package.json"), "utf8"));
+        const okOs = !pj.os || pj.os.some((o) => o === "android" || (o.startsWith("!") && o !== "!android"));
+        const okCpu = !pj.cpu || pj.cpu.some((c) => c === "arm64" || (c.startsWith("!") && c !== "!arm64"));
+        if (!okOs || !okCpu) throw new Error(`npm 装了不支持 android/arm64 的包 ${k}（os=${pj.os} cpu=${pj.cpu}）—— npm 太老？要 10 以上`);
+        lock.push({ name: k.replace(/^.*node_modules\//, ""), version: p.version, source: "npm", homepage: p.resolved, recipe: "-", file: p.resolved, sha256: p.integrity, size: 0, why: COMP.npm.why });
       }
-    };
-    tw.add({ name: `${COMP.npm.dir}/`, type: "5", mode: 0o755, mtime: 0 });
-    tw.add({ name: `${COMP.npm.dir}/node_modules/`, type: "5", mode: 0o755, mtime: 0 });
-    for (const e of fs.readdirSync(nm).sort()) if (e !== ".package-lock.json") add(path.join(nm, e), e);
-    for (const [k, p] of Object.entries(plock)) {
-      if (!k || !fs.existsSync(path.join(w, k, "package.json"))) continue;       // 别的平台的可选依赖：没装
-      const pj = JSON.parse(fs.readFileSync(path.join(w, k, "package.json"), "utf8"));
-      const okOs = !pj.os || pj.os.some((o) => o === "android" || (o.startsWith("!") && o !== "!android"));
-      const okCpu = !pj.cpu || pj.cpu.some((c) => c === "arm64" || (c.startsWith("!") && c !== "!arm64"));
-      if (!okOs || !okCpu) throw new Error(`npm 装了不支持 android/arm64 的包 ${k}（os=${pj.os} cpu=${pj.cpu}）—— npm 太老？要 10 以上`);
-      lock.push({ name: k.replace(/^.*node_modules\//, ""), version: p.version, source: "npm", homepage: p.resolved, recipe: "-", file: p.resolved, sha256: p.integrity, size: 0, why: COMP.npm.why });
+      console.log(`  npm：${lock.filter((l) => l.source === "npm").length} 个包、${nfiles} 个文件`);
+    } finally {
+      fs.rmSync(w, { recursive: true, force: true });
     }
-    fs.rmSync(w, { recursive: true, force: true });
-    console.log(`  npm：${lock.filter((l) => l.source === "npm").length} 个包、${nfiles} 个文件`);
   }
   // 组件自带的文件（入口包装、给 Claude 的 skill）：{{PREFIX}} 换成本应用的前缀
   for (const [p, f] of Object.entries((COMP && COMP.files) || {})) {
@@ -1189,7 +1531,18 @@ if (cmd === "build" || cmd === "component") {
     fr.push(`echo "▸ ${f.pkg}"; "${R.to}files/${p}" configure || echo "  （${f.pkg} 的 postinst 失败，rc=$?）"`);
   }
   const py = R.to + "files/usr/bin/python3";
-  if (EXTRAS) fr.push(`if [ -x "${py}" ]; then echo "▸ 预编译 Python 标准库与 site-packages"; LD_PRELOAD= "${py}" -m compileall -q -j 0 "$(LD_PRELOAD= "${py}" -c "import sysconfig; print(sysconfig.get_path(\x27stdlib\x27))")" >/dev/null 2>&1; fi`);
+  if (EXTRAS) {
+    fr.push(
+      `if [ -f "${py}" ]; then`,
+      `  echo "▸ 预编译 Python 标准库与 site-packages"`,
+      `  if [ "$CCAPP_EXEC" = "loader" ]; then`,
+      `    "${py}" -m compileall -q -j 0 "$("${py}" -c "import sysconfig; print(sysconfig.get_path('stdlib'))")" >/dev/null 2>&1`,
+      `  else`,
+      `    LD_PRELOAD= "${py}" -m compileall -q -j 0 "$(LD_PRELOAD= "${py}" -c "import sysconfig; print(sysconfig.get_path('stdlib'))")" >/dev/null 2>&1`,
+      `  fi`,
+      `fi`
+    );
+  }
   tw.add({ name: `${LX}/first-run.sh`, type: "0", mode: 0o755, mtime: 0, data: Buffer.from(fr.join("\n") + "\n") });
   const manText = [...manifest].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([p, [h, n]]) => `${h} ${n} ${p}`).join("\n") + "\n";
   twAdd({ name: `${LX}/MANIFEST`, type: "0", mode: 0o644, mtime: 0, data: Buffer.from(manText) });
@@ -1236,21 +1589,27 @@ if (cmd === "build" || cmd === "component") {
       packages: lock,
     }, null, 2));
     fs.writeFileSync(path.join(OUT, `SBOM-${BLOCK.id}.tsv`),
-      "package\tversion\tsource\thomepage\trecipe\tsha256\n" +
-      lock.map((l) => [l.name, l.version, l.source, l.homepage, l.recipe, l.sha256].join("\t")).join("\n") + "\n");
+      "package\tversion\tlicense\tsource\thomepage\trecipe\tsha256\n" +
+      lock.map((l) => [l.name, l.version, l.license || "-", l.source, l.homepage, l.recipe, l.sha256].join("\t")).join("\n") + "\n");
     console.log(`\n✓ ${BLOCK.id}：${tarFile}  ${mb(tarInfo.bytes)} → .gz ${mb(gzInfo.bytes)}  ${bins.size} 个命令  用时 ${((Date.now() - t0) / 1000) | 0}s`);
     process.exit(0);
+  }
+  const abiRuntime = {};
+  for (const rn of ["python", "nodejs", "perl", "ruby", "openjdk-21", "glibc"]) {
+    const rec = lock.find((p) => p.name === rn);
+    if (rec) abiRuntime[rn] = rec.version;
   }
   fs.writeFileSync(path.join(OUT, "devkit.lock.json"), JSON.stringify({
     // compat：工具包与 App 外壳的接口版本。改了外壳依赖的布局（路径、first-run 约定…）就加一，旧 App 会拒装新工具包
     target, compat: 1, prefix: R.to + "files/usr", repos: REPOS, snapshot: idx.date,
     tar: { file: path.basename(tarFile), ...tarInfo },
     gz: { file: path.basename(tarFile) + ".gz", ...gzInfo },
+    abi: { runtime: abiRuntime, sonames: abiSonames },
     packages: lock,
   }, null, 2));
   fs.writeFileSync(path.join(OUT, "SBOM.tsv"),
-    "package\tversion\tsource\thomepage\trecipe\tsha256\n" +
-    lock.map((l) => [l.name, l.version, l.source, l.homepage, l.recipe, l.sha256].join("\t")).join("\n") + "\n");
+    "package\tversion\tlicense\tsource\thomepage\trecipe\tsha256\n" +
+    lock.map((l) => [l.name, l.version, l.license || "-", l.source, l.homepage, l.recipe, l.sha256].join("\t")).join("\n") + "\n");
   console.log(`\n✓ ${tarFile}  ${mb(tarInfo.bytes)} → .gz ${mb(gzInfo.bytes)}  用时 ${((Date.now() - t0) / 1000) | 0}s`);
   console.log(`  前缀改写：${patchedFiles} 个文件、${patchedHits} 处（等长，${TERMUX} → ${R.to}）`);
 }

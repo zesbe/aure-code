@@ -9,7 +9,54 @@ public final class PrivRulesTest {
     }
     static void sh(boolean expect, String cmd) { want(expect, "/system/bin/sh", "-c", cmd); }
 
+    static void self(boolean expect, String cmd) {
+        if (PrivRules.touchesSelf(cmd, "cc.codroid") != expect) { fail++; System.out.println("FAIL " + (expect ? "应当算动到自己" : "不该算动到自己") + "：" + cmd); }
+    }
+
+    static void names(boolean expect, String cmd) {
+        if (PrivRules.namesSelf(cmd, "cc.codroid") != expect) { fail++; System.out.println("FAIL namesSelf " + expect + "：" + cmd); }
+    }
+
     public static void main(String[] a) {
+        // 11-04 报告 A3：am start 成功也有输出
+        if (!PrivRules.amStarted(0, "Starting: Intent { cmp=cc.codroid/.MainActivity }")) { fail++; System.out.println("FAIL amStarted 成功输出"); }
+        if (!PrivRules.amStarted(0, "Warning: Activity not started, its current task has been brought to the front")) { fail++; System.out.println("FAIL amStarted 已在前台"); }
+        if (PrivRules.amStarted(0, "Error: Activity class {cc.codroid/x} does not exist.")) { fail++; System.out.println("FAIL amStarted 报错退 0"); }
+        if (PrivRules.amStarted(1, "Starting: Intent")) { fail++; System.out.println("FAIL amStarted 退出码非 0"); }
+        if (PrivRules.amStarted(-1, "java.lang.SecurityException")) { fail++; System.out.println("FAIL amStarted 起不来"); }
+        // 0601c：免问命令点了本应用 / Shizuku 的名也要问
+        names(true, "am force-stop cc.codroid");
+        names(true, "am stop-app 'cc.codro''id'");
+        names(true, "am force-stop moe.shizuku.privileged.api");
+        names(false, "am force-stop com.foo");
+        names(false, "dumpsys meminfo | grep -E '^ +[0-9]'");
+        // 免确认下也要问的：动到本应用、Shizuku / Sui，或写法看不清（审查 0601 中-3、0601b 引号拆词）
+        self(true, "pm uninstall cc.codroid");
+        self(true, "pm uninstall cc.codro\"i\"d");
+        self(true, "am force-stop moe.shizuku.privileged.api");
+        self(true, "rm -rf /data/adb/modules");
+        self(true, "echo Y2MuY29kcm9pZA== | base64 -d | xargs pm uninstall");
+        self(true, "echo Y2MuY29kcm9pZA== | ba''se64 -d | xargs pm uninstall");
+        self(true, "echo Y2MuY29kcm9pZA== | ba\"\"se64 -d | x''args pm uninstall");
+        self(true, "echo pm uninstall cc.xodroid | sed s/x/c/ | sh");
+        self(true, "pm uninstall $P");
+        self(true, "pm uninstall cc.codr*");
+        self(true, "ev''al pm uninstall");
+        // 0601c：sed 转写 / awk 拼接 / . 从管道读
+        self(true, "echo abcdefghij | sed 'y/abcdefghij/pm unistl/' | . /dev/stdin");
+        self(true, "awk 'BEGIN { cmd = \"pm uninstall cc\" \".codroid\"; cmd | getline }'");
+        self(true, "echo x; . /sdcard/x");
+        self(true, "cat /dev/fd/0");
+        self(true, "echo x | { . /proc/self/fd/0; }");
+        self(true, "if :; then . /sdcard/x; fi");
+        self(true, "{ :; }. /sdcard/x");
+        self(true, "echo x | mksh");
+        self(false, "ls . | wc -l");
+        self(false, "pm uninstall com.example.app");
+        self(false, "settings put global window_animation_scale 0.5");
+        self(false, "dumpsys shortcut | grep -c ShortcutInfo");
+        self(false, "am force-stop com.foo; ssh-keygen -h");
+
         // 查看类：直接跑（含 cc-mem、网关自己用的）
         sh(false, "pm list packages");
         sh(false, "pm list packages --uid 10123; pm list packages --uid 10124");
@@ -43,6 +90,7 @@ public final class PrivRulesTest {
         sh(true, "am start -a android.intent.action.CALL -d tel:10086");
         // v0514 审查低-1：打开界面、写共享存储、读 Wi-Fi / 使用记录都要问
         sh(true, "am start --activity-reorder-to-front -n li.dsh.claudecli/.MainActivity");
+        sh(true, "am start --activity-reorder-to-front -n cc.codroid/.MainActivity");
         sh(true, "am start -a android.intent.action.VIEW -d https://example.com");
         sh(true, "am start-activity -n com.x/.A");
         sh(true, "echo hi > /sdcard/a.txt");
@@ -211,6 +259,18 @@ public final class PrivRulesTest {
         want(true, "toybox", "sh", "-c", "pm install x");
         want(true, "env", "X=1", "pm", "install", "x");
         want(true, "python3", "-c", "import os");
+        // 11-03 L-17：sort 起外部程序 / 改临时目录
+        sh(true, "sort --compress-program=toybox x");
+        sh(true, "sort --comp=toybox x");
+        sh(true, "sort -T /data/local/tmp /x");
+        sh(true, "sort --temporary-directory=/x /y");
+        sh(false, "pm list packages | sort -r");
+        // 11-03 H-2：同意的签名只认本机生成、每次验证的钥匙（KeyProperties.ORIGIN_GENERATED=1，IMPORTED=2）
+        if (!PrivRules.consentKeyOk(1, true, 0)) { fail++; System.out.println("FAIL consentKeyOk 每次验证 0"); }
+        if (!PrivRules.consentKeyOk(1, true, -1)) { fail++; System.out.println("FAIL consentKeyOk 每次验证 -1"); }
+        if (PrivRules.consentKeyOk(2, true, 0)) { fail++; System.out.println("FAIL consentKeyOk 导入的钥匙"); }
+        if (PrivRules.consentKeyOk(1, false, 0)) { fail++; System.out.println("FAIL consentKeyOk 不要求验证"); }
+        if (PrivRules.consentKeyOk(1, true, 30)) { fail++; System.out.println("FAIL consentKeyOk 解锁后 30 秒内可用"); }
         if (fail > 0) { System.out.println(fail + " 条不对"); System.exit(1); }
         System.out.println("PrivRules 全过");
     }

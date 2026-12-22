@@ -114,7 +114,8 @@ function todoProgress(ev, l) {
   if (!todos) return null;
   const total = todos.length;
   const done = todos.filter((t) => t && t.status === "completed").length;
-  return { title: l.todoTitle, text: l.todo(done, total), state: "planning" };
+  return { title: l.todoTitle, text: l.todo(done, total), state: "planning",
+    extra: { todoDone: done, todoTotal: total } };
 }
 
 const TOOL_STATE = {
@@ -129,7 +130,7 @@ const toolState = (name) => TOOL_STATE[name] || "working";
 
 /**
  * @param {object} opts
- * @param {(action:string,title:string,text:string,since:number)=>void} opts.send  发通知
+ * @param {(action:string,title:string,text:string,since:number,state:string,extra?:object)=>void} opts.send  发通知
  * @param {()=>Array} [opts.runs]     读活跃轮次（默认空）
  * @param {()=>string} [opts.lang]    最近界面语言
  * @param {()=>number} [opts.clock]   当前时间（测试可替换）
@@ -149,20 +150,36 @@ export function createWorkIsland(opts = {}) {
 
   const L = () => (String(lang() || "zh").startsWith("zh") ? ZH : EN);
   const liveRuns = () => (runs() || []).filter((r) => r && !r.ended);
+  // 打开工作岛时可能已经有待确认的请求（run.perms）：不能一直显示「正在干活」（0.6.9 审计 195-P.5）
+  const permCount = (run) => (run && run.perms && typeof run.perms.size === "number" ? run.perms.size : Array.isArray(run && run.perms) ? run.perms.length : 0);
 
-  let active = null;        // { id, startedAt, last }
+  let active = null;        // { id, sessionId, startedAt, last }
   let shown = false;        // 岛上还挂着东西（干活中，或「任务完成」还没收起）
+  let lastFrame = null;     // 最新一帧快照：给内置宿主重连 /api/events 时在 hello 里立即同步
   let doneTimer = null;
   let idleTimer = null;
   let lastSent = 0;
   let pending = null;       // 节流时保留的最后一条
   let pendingTimer = null;
 
-  const emit = (action, title, text, since, state) => {
-    try { send(action, title, text, since, state); } catch {}
+  const makeFrame = (action, title, text, since, state, extra, sessionId) => {
+    if (action === "IDLE") return null;
+    const f = { action, title: title || "", text: text || "", since: since || 0, state: state || "", sessionId: sessionId || "" };
+    if (extra && Number.isInteger(extra.todoTotal) && extra.todoTotal > 0) {
+      f.todoDone = extra.todoDone || 0;
+      f.todoTotal = extra.todoTotal;
+    }
+    return f;
   };
-  const emitSync = (action, title, text, since, state) => {
-    try { sendSync(action, title, text, since, state); } catch {}
+  const emit = (action, title, text, since, state, extra, meta) => {
+    const sid = (meta && meta.sessionId) || (active && active.sessionId) || "";
+    lastFrame = makeFrame(action, title, text, since, state, extra, sid);
+    try { send(action, title, text, since, state, extra, sid ? { sessionId: sid } : undefined); } catch {}
+  };
+  const emitSync = (action, title, text, since, state, extra, meta) => {
+    const sid = (meta && meta.sessionId) || (active && active.sessionId) || "";
+    lastFrame = makeFrame(action, title, text, since, state, extra, sid);
+    try { sendSync(action, title, text, since, state, extra, sid ? { sessionId: sid } : undefined); } catch {}
   };
 
   function clearPending() {
@@ -170,15 +187,16 @@ export function createWorkIsland(opts = {}) {
     pending = null;
   }
 
-  function sendUpdate(title, text, since, state) {
+  function sendUpdate(title, text, since, state, extra) {
     const t = clock();
     if (t - lastSent >= throttleMs) {
+      clearPending();
       lastSent = t;
       shown = true;
-      emit("UPDATE", title, text, since, state);
+      emit("UPDATE", title, text, since, state, extra);
       return;
     }
-    pending = { title, text, since, state };
+    pending = { title, text, since, state, extra };
     if (pendingTimer) return;
     pendingTimer = setTimeout(() => {
       pendingTimer = null;
@@ -187,40 +205,64 @@ export function createWorkIsland(opts = {}) {
       pending = null;
       lastSent = clock();
       shown = true;
-      emit("UPDATE", p.title, p.text, p.since, p.state);
+      emit("UPDATE", p.title, p.text, p.since, p.state, p.extra);
     }, Math.max(0, throttleMs - (t - lastSent)));
   }
 
-  function update(text, title, state) {
+  function update(text, title, state, extra) {
     if (!active) return;
     const t = title || L().working;
     const x = text || "";
     const st = state || "working";
-    const key = t + "|" + x + "|" + st;
+    const progress = extra && extra.todoTotal ? `|${extra.todoDone}/${extra.todoTotal}` : "";
+    const key = t + "|" + x + "|" + st + progress;
     if (key === active.last) return;
     active.last = key;
-    sendUpdate(t, x, active.startedAt, st);
+    sendUpdate(t, x, active.startedAt, st, extra);
   }
 
   function start(run, text) {
+    const rid = (run && (run.id || run.runId)) || "";
+    const sid = (run && typeof run.sessionId === "string") ? run.sessionId : "";
     if (active) {
-      if (run && run.id) active.id = run.id;
-      return update(text);
+      let switched = false;
+      // 并行会话：显示换到另一轮时，计时按那一轮自己的开始时间算（0.6.9 审计 195-P.5）
+      if (rid && rid !== active.id) {
+        active.id = rid;
+        active.sessionId = sid;
+        active.startedAt = Number(run.startedAt) || active.startedAt;
+        active.last = "";
+        switched = true;
+      } else if (sid && !active.sessionId) {
+        active.sessionId = sid;
+        if (lastFrame && lastFrame.action === "UPDATE" && !lastFrame.sessionId) {
+          lastFrame = { ...lastFrame, sessionId: sid };
+        }
+      }
+      // 已经在显示了：state 快照每次都会走到这里，别把「等你确认」之类刷回「正在干活」（#97 02-010）。
+      // 状态变化由各自的事件（perm_resolved、phase…）来改；但快照里已经有待确认的请求、或刚切到另一轮时要立刻刷新
+      if (permCount(run)) update(L().perm(""), L().waiting, "waiting");
+      else if (text) update(text);
+      else if (switched) update(L().start, L().working, "working");
+      return;
     }
     clearPending();
     if (doneTimer) { clearTimeout(doneTimer); doneTimer = null; }
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
     active = {
-      id: (run && run.id) || "",
+      id: rid,
+      sessionId: sid,
       startedAt: Number(run && run.startedAt) || clock(),
       last: "",
     };
-    update(text || L().start, L().working, "working");
+    if (permCount(run)) update(L().perm(""), L().waiting, "waiting");
+    else update(text || L().start, L().working, "working");
   }
 
   function finish(reason) {
     if (!active) return;
     const ms = Math.max(0, clock() - active.startedAt);
+    const doneSid = active.sessionId || "";
     active = null;
     clearPending();
     if (doneTimer) clearTimeout(doneTimer);
@@ -233,7 +275,7 @@ export function createWorkIsland(opts = {}) {
       const human = humanDuration(sec, L() === ZH);
       const text = L().took(human) + (reason ? ` · ${reason}` : "");
       shown = true;
-      emit("DONE", L().done, text, 0, "done");
+      emit("DONE", L().done, text, 0, "done", undefined, doneSid ? { sessionId: doneSid } : undefined);
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         idleTimer = null;
@@ -244,6 +286,7 @@ export function createWorkIsland(opts = {}) {
 
   function handleEvent(ev) {
     if (!ev || !ev.type) return;
+    const otherRun = !!(ev.runId && active && active.id && ev.runId !== active.id);
     switch (ev.type) {
       case "run_start":
         start(ev);
@@ -253,9 +296,11 @@ export function createWorkIsland(opts = {}) {
         else if (active && !liveRuns().length) finish("");
         break;
       case "run_busy":
+        if (otherRun) break;
         update(L().resume, L().working, "working");
         break;
       case "phase":
+        if (otherRun) break;
         if (ev.phase === "wait") update(L().wait, L().titleWait, "thinking");
         else if (ev.phase === "think") update(L().think, L().titleThink, "thinking");
         else if (ev.phase === "text") update(L().text, L().titleText, "writing");
@@ -263,37 +308,46 @@ export function createWorkIsland(opts = {}) {
         else if (ev.phase === "retry") update(L().wait, L().titleRetry, "thinking");
         break;
       case "tool_use": {
+        if (otherRun) break;
         const todo = todoProgress(ev, L());
-        if (todo) update(todo.text, todo.title, todo.state);
+        if (todo) update(todo.text, todo.title, todo.state, todo.extra);
         else update(L().tool(L().toolName(ev.name)), L().toolTitle(ev.name), toolState(ev.name));
         break;
       }
       case "tasks": {
         // TaskCreate / TaskUpdate 的清单（goal.mjs 的 tasksCheck）：只数数字，不转发 subject / active 原文。
         // tasks 为 null 表示清单被清空，这时什么也不做，等下一个事件刷新。
+        if (ev.sessionId && active && active.sessionId && ev.sessionId !== active.sessionId) break;
         const list = Array.isArray(ev.tasks) ? ev.tasks : null;
         if (!list || !list.length) break;
         const total = list.length;
         const done = list.filter((t) => t && t.status === "completed").length;
-        update(L().todo(done, total), L().todoTitle, "planning");
+        update(L().todo(done, total), L().todoTitle, "planning",
+          { todoDone: done, todoTotal: total });
         break;
       }
       case "perm_request":
+        if (active && typeof ev.sessionId === "string" && ev.sessionId) active.sessionId = ev.sessionId;
         update(L().perm(L().toolName(ev.tool || ev.name)), L().waiting, "waiting");
         break;
       case "perm_resolved":
+        if (otherRun) break;
         update(L().resume, L().working, "working");
         break;
       case "compacting":
+        if (otherRun) break;
         update(L().compact, L().titleCompact, "thinking");
         break;
       case "sub_progress":
+        if (otherRun) break;
         update(L().sub, L().titleSub, "subtask");   // 不转发子任务描述：是模型写的原文，可能带路径、用户内容
         break;
       case "run_idle":
+        if (otherRun) break;
         if (ev.bg > 0) update(L().bg, L().titleBg, "working");
         break;
       case "error":
+        if (otherRun) break;
         // 不转发 message：可能带路径/命令输出。正文给一句固定话，
         // 别发空串（应用缺 text 时会把上一句清掉，看起来像没更新）。
         update(L().errorText, L().titleError, "error");
@@ -306,14 +360,15 @@ export function createWorkIsland(opts = {}) {
     }
   }
 
-  function stop(sync = false) {
+  // force：用户关开关 / 网关退出 / 启动清理时，即使这一进程里没显示过东西，也发一次 IDLE 把岛上可能残留的旧胶囊收掉
+  function stop(sync = false, force = false) {
     const had = active || shown;
     active = null;
     shown = false;
     clearPending();
     if (doneTimer) { clearTimeout(doneTimer); doneTimer = null; }
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-    if (had) {
+    if (had || force) {
       const fn = sync ? emitSync : emit;
       fn("IDLE", L().idleTitle, L().idleText, 0, "idle");
     }
@@ -323,6 +378,7 @@ export function createWorkIsland(opts = {}) {
     handleEvent,
     start,
     stop,
+    snapshot: () => (lastFrame ? { ...lastFrame } : null),
     get active() { return active; },
   };
 }

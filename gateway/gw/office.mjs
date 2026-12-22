@@ -4,9 +4,11 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { CFG, HERE, PREFIX, log, tz } from "./config.mjs";
 import { ensureShell, killTree } from "./claude.mjs";
-import { NEXT, readBody, sendJson } from "./http.mjs";
+import { NEXT, rangeOf, readJsonObj, sendJson } from "./http.mjs";
 import { safeFilePath } from "./files.mjs";
 import { termEnv } from "./terminal.mjs";
+import { markChild, unmarkChild } from "./components.mjs";
+import { writeAtomic } from "./statefile.mjs";
 const OFFICE_ENV_DENY = /^(ANTHROPIC_|OPENAI_|GH_|GITHUB_|GITLAB_|GITEE_|AWS_|AZURE_|GOOGLE_|GCP_|HF_|HUGGING|NPM_|DEEPSEEK_|MOONSHOT_|DASHSCOPE_|ZHIPU|ARK_|XAI_|OPENROUTER_|CLAUDE_CODE_OAUTH)|_(KEY|KEYS|TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|AUTH|CREDENTIAL|CREDENTIALS|COOKIE|SESSION)(_FILE)?$|^(PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|APIKEY)$/i;
 
 // ── Office 文档：docx / xlsx 前端自己渲染；ppt / pptx / doc / odt… 交给 LibreOffice 转成 PDF 再看 ──
@@ -38,12 +40,15 @@ ${alias(["Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI", "SimHei", "黑
 </fontconfig>
 `;
   let cur = ""; try { cur = fs.readFileSync(f, "utf8"); } catch {}
-  if (cur !== xml) fs.writeFileSync(f, xml);
+  if (cur !== xml) writeAtomic(f, xml);
   return f;
 }
 
 // 一次只转一个（LibreOffice 吃内存，同一个配置目录也不能两个实例同时用）；同一份文件重复请求合并成一个
 const officeJobs = new Map();
+// 转完交出去的是哪一版：key → 源文件。转换途中源文件被别的应用存了一次，读的时候按现在的源文件算出来的是另一个 key，
+// 刚转好的那份就找不到了（#145-3）。POST 回执把 key 带给前端，GET 认这张表里同一个文件的 key；只留最近几十条
+const officeDone = new Map();
 let officeQ = Promise.resolve();
 function officePdf(file) {
   const st = fs.statSync(file);
@@ -55,16 +60,34 @@ function officePdf(file) {
   job.finally(() => officeJobs.delete(key)).catch(() => {});
   return job;
 }
+/** 上一次网关被杀 / 转换早期失败留下的 work-*（里面有用户文档副本）：超过 2 小时的一律清掉（200-8-09） */
+function officeCleanWork() {
+  try {
+    const now = Date.now();
+    for (const f of fs.readdirSync(OFFICE_DIR)) {
+      if (!/^work-/.test(f)) continue;
+      const p = path.join(OFFICE_DIR, f);
+      try { if (now - fs.statSync(p).mtimeMs > 2 * 3600e3) fs.rmSync(p, { recursive: true, force: true }); } catch {}
+    }
+  } catch {}
+}
 function officeConvert(file, key, out) {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(OFFICE_DIR, { recursive: true });
     const work = path.join(OFFICE_DIR, "work-" + key);
-    fs.rmSync(work, { recursive: true, force: true });
-    fs.mkdirSync(work);
     // 文件名可能带空格、中文、奇怪符号：先拷成固定名字再转，转出来的就是 in.pdf
     const ext = path.extname(file).toLowerCase().replace(/[^.a-z0-9]/g, "") || ".bin";
     const src = path.join(work, "in" + ext);
-    fs.copyFileSync(file, src);
+    try {
+      officeCleanWork();
+      fs.rmSync(work, { recursive: true, force: true });
+      fs.mkdirSync(work);
+      fs.copyFileSync(file, src);
+    } catch (e) {
+      // 早期失败（源文件读不了、空间不够）：把已建的 work 目录收掉，别留文档副本（200-8-09）
+      try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
+      return reject(e);
+    }
     // 解析的是外来文档，LibreOffice 又是出过不少漏洞的解析器（审查 10-30 第九份 后端低6）：HOME / TMPDIR 指到这次的工作目录，
     // 不让它顺手碰到真 home 里的令牌和配置；指向密钥、令牌的环境变量一个不给。字体缓存放 office 自己的目录，免得每次重建
     const env = { ...termEnv(), FONTCONFIG_FILE: officeFonts(), SAL_USE_VCLPLUGIN: "svp", HOME: work, TMPDIR: work, XDG_CACHE_HOME: path.join(OFFICE_DIR, "cache"), XDG_CONFIG_HOME: path.join(work, ".config") };
@@ -78,25 +101,37 @@ function officeConvert(file, key, out) {
     const argv = [ensureShell(), "-c", 'exec "$0" "$@"', ...(fs.existsSync(nice) ? [nice, "-n", "5"] : []), sofficePath(), ...args];
     const t0 = Date.now();
     const c = spawn(argv[0], argv.slice(1), { env, cwd: work, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    // 和组件安装共用同一套运行标记（0.6.9 审计 195-T.4）：网关被 SIGKILL 后这个 detached 的 soffice
+    // 会被 init 收养、继续写 work 目录；下一任网关启动时 reapComponentRuns() 按标记把它清掉。
+    // 标记里记 soffice 的路径（不是 shell 包装），reap 按 /proc/<pid>/cmdline 认领时才认得出
+    const mark = markChild(c, sofficePath(), args);
     let log2 = "";
     const grab = (d) => { if (log2.length < 8192) log2 += d; };
     c.stdout.on("data", grab); c.stderr.on("data", grab);
     const timer = setTimeout(() => { try { killTree(c); } catch {} }, 4 * 60e3);
-    c.on("error", (e) => { clearTimeout(timer); reject(e); });
+    c.on("error", (e) => { clearTimeout(timer); unmarkChild(mark); try { fs.rmSync(work, { recursive: true, force: true }); } catch {} reject(e); });
     c.on("close", (code) => {
       clearTimeout(timer);
-      const pdf = path.join(work, "in.pdf");
-      if (fs.existsSync(pdf) && fs.statSync(pdf).size > 0) {
-        fs.renameSync(pdf, out);
+      unmarkChild(mark);
+      // 这里跑在事件回调里：statSync/renameSync 抛错没人接，会直接带走整个网关（199-8-01）
+      try {
+        const pdf = path.join(work, "in.pdf");
+        if (fs.existsSync(pdf) && fs.statSync(pdf).size > 0) {
+          fs.renameSync(pdf, out);
+          fs.rmSync(work, { recursive: true, force: true });
+          log(`[office] ${path.basename(file)} → PDF ${Math.round((Date.now() - t0) / 100) / 10}s`);
+          officePrune();
+          return resolve(out);
+        }
         fs.rmSync(work, { recursive: true, force: true });
-        log(`[office] ${path.basename(file)} → PDF ${Math.round((Date.now() - t0) / 100) / 10}s`);
-        officePrune();
-        return resolve(out);
+        const why = log2.trim().split("\n").filter((l) => /error|fail|exception/i.test(l)).pop() || log2.trim().split("\n").pop() || "";
+        log(`[office] 转换失败 rc=${code}：${log2.trim().slice(-400)}`);
+        reject(new Error(tz("LibreOffice 没转出来") + (why ? "：" + why.slice(0, 200) : `（rc=${code}）`)));
+      } catch (e) {
+        try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
+        log(`[office] 收尾失败：${e && (e.stack || e.message)}`);
+        reject(e);
       }
-      fs.rmSync(work, { recursive: true, force: true });
-      const why = log2.trim().split("\n").filter((l) => /error|fail|exception/i.test(l)).pop() || log2.trim().split("\n").pop() || "";
-      log(`[office] 转换失败 rc=${code}：${log2.trim().slice(-400)}`);
-      reject(new Error(tz("LibreOffice 没转出来") + (why ? "：" + why.slice(0, 200) : `（rc=${code}）`)));
     });
   });
 }
@@ -144,20 +179,40 @@ export async function routeOffice(req, res, u, p) {
     return sendJson(res, 200, { have: false, install: officeInstall() });
   }
   if (p === "/api/office/pdf") {
-    const r = safeFilePath(req.method === "GET" ? u.searchParams.get("path") : JSON.parse((await readBody(req)) || "{}").path);
+    let rawPath;
+    if (req.method === "GET") rawPath = u.searchParams.get("path");
+    else if (req.method === "POST") {
+      const b = await readJsonObj(req, res);
+      if (!b) return;
+      rawPath = b.path;
+    } else return NEXT;
+    const r = safeFilePath(rawPath);
     if (r.error) return sendJson(res, r.status || 404, { error: r.error });
     if (req.method === "GET") {
-      const out = path.join(OFFICE_DIR, officeKey(r.file, fs.statSync(r.file)) + ".pdf");
+      const k = u.searchParams.get("k") || "";
+      const key = /^[0-9a-f]{20}$/.test(k) && officeDone.get(k) === r.file ? k : officeKey(r.file, fs.statSync(r.file));
+      const out = path.join(OFFICE_DIR, key + ".pdf");
       let st; try { st = fs.statSync(out); } catch { return sendJson(res, 404, { error: "not converted" }); }
-      res.writeHead(200, { "content-type": "application/pdf", "content-length": st.size, "cache-control": "no-store" });
-      const rs = fs.createReadStream(out);
+      // PDF 也要支持 Range：阅读器按需取页，以前只能整份下载（195-C.2）
+      const rg = rangeOf(req.headers.range, st.size);
+      if (rg && rg.bad) { res.writeHead(416, { "content-range": `bytes */${st.size}` }); return res.end(); }
+      const head = { "content-type": "application/pdf", "content-length": rg ? rg.end - rg.start + 1 : st.size, "accept-ranges": "bytes", "cache-control": "no-store" };
+      if (rg) head["content-range"] = `bytes ${rg.start}-${rg.end}/${st.size}`;
+      res.writeHead(rg ? 206 : 200, head);
+      const rs = fs.createReadStream(out, rg ? { start: rg.start, end: rg.end } : undefined);
       rs.on("error", () => { try { res.destroy(); } catch {} });
+      res.on("close", () => { if (!res.writableFinished) rs.destroy(); });     // 客户端中途断开就关源（#148-1）
       rs.pipe(res);
       return;
     }
     if (!officeHave()) return sendJson(res, 200, { ok: false, missing: true, can: !!PREFIX });
-    try { await officePdf(r.file); } catch (e) { return sendJson(res, 200, { ok: false, message: e.message }); }
-    return sendJson(res, 200, { ok: true, url: "/api/office/pdf?path=" + encodeURIComponent(r.file) });
+    let out;
+    try { out = await officePdf(r.file); } catch (e) { return sendJson(res, 200, { ok: false, message: e.message }); }
+    const key = path.basename(out, ".pdf");
+    officeDone.delete(key); officeDone.set(key, r.file);
+    if (officeDone.size > 64) officeDone.delete(officeDone.keys().next().value);
+    return sendJson(res, 200, { ok: true, url: "/api/office/pdf?path=" + encodeURIComponent(r.file) + "&k=" + key });
   }
   return NEXT;
 }
+export const _officeForTest = { officeKey, officeConvert, OFFICE_DIR, officeDone };   // 只给测试用

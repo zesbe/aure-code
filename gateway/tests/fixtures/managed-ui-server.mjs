@@ -24,6 +24,7 @@ export async function startManagedUiServer() {
     removalMode: "success", historyDelay: {}, ui: {},
     configRequests: [], configResponses: [], configMode: "success", configDelay: 0,
     modelsRequests: [], modelsResponses: [], modelsMode: "success", modelsDelay: 0,
+    repairRequests: [], repairMode: "success", repairDelay: 0,
     models: [{ id: "synthetic-listed-a" }, { id: "synthetic-listed-b" }],
     config: { installed: true, configured: true, hasKey: true, apiKey: FAKE_OLD_KEY, endpoint: "https://old.synthetic.invalid/v1", model: "synthetic-old-model", providerId: "synthetic-bridge", local: { state: "ready" } },
     providerActive: "synthetic", sessionModelWrites: [],
@@ -114,9 +115,28 @@ export async function startManagedUiServer() {
         state.modelsResponses.push(JSON.stringify(reply));
         return json(res, reply);
       }
+      if (p === "/api/components/openai-bridge/repair") {
+        if (req.method !== "POST") return json(res, { ok: false }, 405);
+        const body = await bodyOf(req); state.repairRequests.push(body);
+        if (state.repairDelay) await new Promise(r => setTimeout(r, state.repairDelay));
+        if (body.consent !== true) return json(res, { ok: false, code: "invalid_input" }, 400);
+        if (state.repairMode === "REPAIR_PARTIAL" && body.action === "apply") {
+          state.configMode = "success";
+          return json(res, { ok: false, code: "REPAIR_PARTIAL", committed: true, scope: "APP_METADATA", message: CONFIG_ERROR }, 409);
+        }
+        if (!["success", "REPAIR_PARTIAL"].includes(state.repairMode)) return json(res, { ok: false, code: state.repairMode, message: CONFIG_ERROR }, 409);
+        if (body.action === "inspect") return json(res, { ok: true, repair: { available: true, action: "SYNC_APP_METADATA", ticket: "e".repeat(48), expiresIn: 60, changes: ["MODELS"], models: [{ id: "synthetic-old-model", contextWindow: 200000 }] } });
+        if (body.action === "apply" && body.ticket === "e".repeat(48)) {
+          state.configMode = "success";
+          return json(res, { ok: true, repaired: true, scope: "APP_METADATA" });
+        }
+        return json(res, { ok: false, code: "REPAIR_STALE" }, 409);
+      }
       if (p === "/api/components/openai-bridge/config") {
         if (req.method === "GET") {
           if (state.configMode === "get-error") return json(res, { ok: false, code: "fixture-read-error", message: CONFIG_ERROR }, 503);
+          if (["get-conflict", "get-provider-conflict", "get-model-conflict", "get-private-check"].includes(state.configMode))
+            return json(res, { ok: false, code: "RUNTIME_CONFLICT", ...(state.configMode === "get-conflict" ? {} : { check: state.configMode === "get-private-check" ? CONFIG_ERROR : state.configMode === "get-model-conflict" ? "MODEL_LIST" : "APP_PROVIDER" }), message: CONFIG_ERROR }, 409);
           return json(res, configReply());
         }
         if (req.method !== "POST") return json(res, { ok: false }, 405);
@@ -125,12 +145,16 @@ export async function startManagedUiServer() {
         if (state.configDelay) await new Promise((r) => setTimeout(r, state.configDelay));
         if (state.configMode === "http-error" || state.configMode === "busy") return json(res, { ok: false, code: "fixture-local-error", message: CONFIG_ERROR }, state.configMode === "busy" ? 409 : 503);
         if (state.configMode === "field-error") return json(res, { ok: false, field: "model", code: "invalid-model", message: "Synthetic model validation rejected" }, 400);
+        if (state.configMode.startsWith("save-fault:")) return json(res, { ok: false, saved: false, localReady: false, code: state.configMode.slice(11), message: CONFIG_ERROR }, 400);
+        if (state.configMode === "provider-save-error") return json(res, { ok: false, saved: true, localReady: false, code: "provider_save_failed", message: CONFIG_ERROR }, 400);
         let endpoint;
         try { endpoint = normalizedEndpoint(body.endpoint); } catch { return json(res, { ok: false, field: "endpoint", code: "invalid-endpoint" }, 400); }
         const changed = state.config.hasKey && new URL(state.config.endpoint).origin !== new URL(endpoint).origin;
         if (!body.apiKey && (!state.config.hasKey || changed)) return json(res, { ok: false, field: "apiKey", code: "key-required" }, 400);
         if (!body.model || /[,\u0000-\u001f\u007f]/.test(body.model)) return json(res, { ok: false, field: "model", code: "invalid-model" }, 400);
-        Object.assign(state.config, { endpoint, model: body.model, apiKey: body.apiKey || state.config.apiKey, configured: true, hasKey: true, local: { state: state.configMode === "not-ready" ? "error" : "ready" } });
+        const models = body.models || [{ id: body.model, contextWindow: body.contextWindow || 200000 }];
+        Object.assign(state.config, { endpoint, model: body.model, models, contextWindow: models.find((m) => m.id === body.model)?.contextWindow || 200000,
+          apiKey: body.apiKey || state.config.apiKey, configured: true, hasKey: true, local: { state: state.configMode === "not-ready" ? "error" : "ready" } });
         return json(res, configReply());
       }
       if (p === "/api/session-model" && req.method === "POST") {
@@ -174,6 +198,7 @@ export async function startManagedUiServer() {
         "/api/fonts": { items: [] }, "/api/notices": { items: [] },
         "/api/devkit/modules": { supported: false }, "/api/custom": { supported: false },
         "/api/gh/auth": { installed: false }, "/api/ext/plugins": { installed: [], available: [], items: [], total: 0 },
+        "/api/ext/off": { comp: [], mod: [] },
         "/api/ext/skills": { items: [] }, "/api/ext/mcp": { items: [] }, "/api/ext/marketplaces": { items: [] },
         "/api/ext/hooks": { hooks: {}, scopes: [], user: {}, project: {}, workspace: "/synthetic/workspace" },
         "/api/commands": { scopes: [{ scope: "user", items: [] }, { scope: "project", items: [] }], workspace: "/synthetic/workspace" },
@@ -184,6 +209,14 @@ export async function startManagedUiServer() {
         "/api/energy": { supported: false, items: [] }, "/api/billing": { supported: false },
         "/api/bookmarks": { items: [] }, "/api/orphans": { items: [] }, "/api/login/status": { loggedIn: false },
       };
+      if (p === "/api/models") {
+        const selected = url.searchParams.get("provider"), browse = url.searchParams.get("browse") || selected;
+        const configured = state.config.models || [{ id: state.config.model, contextWindow: 200000 }];
+        const current = url.searchParams.get("model") || "synthetic-model";
+        Object.assign(routes[p], { provider: selected || "synthetic", listProvider: browse || "synthetic", defaultModel: state.config.model,
+          ...(browse === state.config.providerId ? { models: configured.map((m) => ({ id: m.id, context_window: m.contextWindow, input_modalities: ["text"] })) } : {}),
+          contextWindow: selected === state.config.providerId ? configured.find((m) => m.id === current)?.contextWindow || 200000 : 200000 });
+      }
       if (Object.hasOwn(routes, p)) return json(res, routes[p]);
       if (p.startsWith("/api/")) {
         state.unexpected.push(`GET ${p}`);

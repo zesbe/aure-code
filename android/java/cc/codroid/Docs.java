@@ -82,17 +82,73 @@ public final class Docs extends DocumentsProvider {
         catch (Exception e) { return false; }
     }
 
-    private String idOf(File f) throws FileNotFoundException {
+    /** 不通过文件访问框架交出去的文件：workspace 下的 .claude/settings(.local).json 里常放 ANTHROPIC_AUTH_TOKEN，
+     *  settings / hooks 还能挂钩子，.credentials.json 存登录凭据 —— 目录授权给文件管理器一次，不能把凭据和钩子交出去。
+     *  私有密钥目录（.ssh/.gnupg/.ccapp-userconf/.local/share/cccodroid/claude）整体拦住；
+     *  但项目级 .claude 目录下的非敏感文件（commands/agents/skills/CLAUDE.md）与外层项目目录的改名/删除照旧放行，与 v0.8.3 保持一致。 */
+    static boolean sensitive(File f) {
+        if (f == null) return false;
+        String nm = f.getName();
+        String p = f.getPath().replace('\\', '/');
+        File parent = f.getParentFile();
+        String pn = parent != null ? parent.getName() : "";
+        if (".ssh".equals(nm) || ".gnupg".equals(nm) || ".ccapp-userconf".equals(nm)) return true;
+        if (p.endsWith("/.local/share/cccodroid/claude") || p.contains("/.local/share/cccodroid/claude/")) return true;
+        if (p.contains("/.ssh/") || p.contains("/.gnupg/") || p.contains("/.ccapp-userconf/")) return true;
+        if (p.endsWith("/.claude/hooks") || p.contains("/.claude/hooks/")) return true;
+        if (".claude".equals(pn) && (nm.matches("settings(\\.local)?\\.json") || ".credentials.json".equals(nm) || "hooks".equals(nm))) return true;
+        return false;
+    }
+
+    private static boolean isClaudeMetaDir(File f) {
+        if (f == null) return false;
+        if (".claude".equals(f.getName())) return true;
+        try { return ".claude".equals(f.getCanonicalFile().getName()); }
+        catch (java.io.IOException ignored) { return false; }
+    }
+
+    /** 软链接按真实路径再认一遍：工作区里自己建的别名可以指向 .claude/settings.json 或敏感目录，只看名字会漏。 */
+    private static void denySensitive(File f) throws FileNotFoundException {
+        if (sensitive(f)) throw new FileNotFoundException(Tr.t("这个文件不通过文件访问提供"));
         try {
-            String base = home.getCanonicalPath();
-            String path = f.getCanonicalPath();
-            if (path.equals(base)) return ROOT_ID;
-            // 指到作用域外的软链接：不给 ID（列目录时跳过这一条）。以前直接截前缀，路径比根短就抛越界，整个目录列不出来
-            if (!path.startsWith(base + File.separator)) throw new FileNotFoundException("越界：" + f.getName());
-            return ROOT_ID + "/" + path.substring(base.length() + 1);
-        } catch (java.io.IOException e) {
-            throw new FileNotFoundException(f.getName());
+            if (sensitive(f.getCanonicalFile())) throw new FileNotFoundException(Tr.t("这个文件不通过文件访问提供"));
+        } catch (java.io.IOException ignored) { /* 悬空链接：交给后面存在性 / 越界检查 */ }
+    }
+
+    /** 目录树内是否包含敏感文件/目录（供删/改名拦截：改名父目录会把受保护文件带走并绕过路径名匹配）。 */
+    static boolean containsSensitive(File f) {
+        if (f == null) return false;
+        if (sensitive(f)) return true;
+        try { if (sensitive(f.getCanonicalFile())) return true; } catch (java.io.IOException ignored) {}
+        if (isSymlink(f) || !f.isDirectory()) return false;
+        File[] kids = f.listFiles();
+        if (kids == null) return false;
+        for (File k : kids) {
+            if (containsSensitive(k)) return true;
         }
+        return false;
+    }
+
+    static void denySensitiveTree(File f) throws FileNotFoundException {
+        denySensitive(f);
+        if (containsSensitive(f)) throw new FileNotFoundException(Tr.t("这个文件不通过文件访问提供"));
+    }
+
+    static boolean wantsTruncate(String mode) {
+        return mode != null && mode.contains("w") && !mode.contains("a") && (mode.indexOf('r') < 0 || mode.indexOf('t') >= 0);
+    }
+
+    /** ID 用名字本身的路径（不解开软链接），越界检查照旧按真实路径（checked）。
+     *  以前 ID 用真实路径：工作区里 alias.txt → target.txt，列出来名字是 alias.txt、ID 却是 target.txt，
+     *  在文件管理器里删「别名」实际删掉了原文件（审查 v0.5.20 06-002） */
+    private String idOf(File f) throws FileNotFoundException {
+        // 指到作用域外的软链接：不给 ID（列目录时跳过这一条）
+        checked(f);
+        String base = home.getAbsoluteFile().toPath().normalize().toString();
+        String path = f.getAbsoluteFile().toPath().normalize().toString();
+        if (path.equals(base)) return ROOT_ID;
+        if (!path.startsWith(base + File.separator)) throw new FileNotFoundException("越界：" + f.getName());
+        return ROOT_ID + "/" + path.substring(base.length() + 1);
     }
 
     private static String mimeOf(File f) {
@@ -116,6 +172,7 @@ public final class Docs extends DocumentsProvider {
 
     /** 先算 ID 再建行：ID 算不出来（越界的链接）就整条不加，不留空行 */
     private void row(MatrixCursor c, File f) throws FileNotFoundException {
+        denySensitive(f);   // 敏感文件连列表和搜索里都不出现（0.6.10 审计 199-1-01）
         String id = idOf(f);
         MatrixCursor.RowBuilder r = c.newRow();
         r.add(Document.COLUMN_DOCUMENT_ID, id);
@@ -161,6 +218,7 @@ public final class Docs extends DocumentsProvider {
     @Override
     public Cursor queryChildDocuments(String parentId, String[] projection, String sortOrder) throws FileNotFoundException {
         File dir = fileOf(parentId);
+        denySensitive(dir);
         String[] cols = projection != null ? projection : new String[] {
             Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
             Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS };
@@ -197,6 +255,7 @@ public final class Docs extends DocumentsProvider {
             visited++;
             for (File k : list) {
                 if (k.getName().startsWith(".git")) continue;
+                if (sensitive(k)) continue;
                 if (k.isDirectory() && !isSymlink(k)) { if (depthOf(k) < 4) queue.add(k); }   // 不顺着链接翻到作用域外
                 if (k.getName().toLowerCase(Locale.ROOT).contains(q)) {
                     try { row(c, k); found++; } catch (FileNotFoundException ignored) {}
@@ -221,12 +280,50 @@ public final class Docs extends DocumentsProvider {
 
     @Override
     public ParcelFileDescriptor openDocument(String docId, String mode, CancellationSignal signal) throws FileNotFoundException {
-        ParcelFileDescriptor pfd = ParcelFileDescriptor.open(fileOf(docId), ParcelFileDescriptor.parseMode(mode));
+        File target = fileOf(docId);
+        denySensitive(target);   // 读和写都不给（0.6.10 审计 199-1-01）
+        if (mode == null) throw new FileNotFoundException("invalid mode");
+        int pfdMode = ParcelFileDescriptor.parseMode(mode);
+        int rwMask = ParcelFileDescriptor.MODE_READ_ONLY | ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_READ_WRITE;
+        int rw = pfdMode & rwMask;
+        // 不在 open() 时带 O_TRUNC（Wave 3 4.3）：写模式带 O_NOFOLLOW 且无截断打开，完成 /proc/self/fd 与 st_nlink 核验后再按需 ftruncate(..., 0)；
+        // 纯读模式不加 O_NOFOLLOW 以兼容工作区内合法软链别名（仍靠下方 /proc/self/fd 真路径复核防越界）
+        boolean isWrite = rw == ParcelFileDescriptor.MODE_WRITE_ONLY || rw == ParcelFileDescriptor.MODE_READ_WRITE;
+        int flags = android.system.OsConstants.O_CLOEXEC | (isWrite ? android.system.OsConstants.O_NOFOLLOW : 0);
+        if (rw == ParcelFileDescriptor.MODE_READ_WRITE) flags |= android.system.OsConstants.O_RDWR;
+        else if (rw == ParcelFileDescriptor.MODE_WRITE_ONLY) flags |= android.system.OsConstants.O_WRONLY;
+        else flags |= android.system.OsConstants.O_RDONLY;
+        if ((pfdMode & ParcelFileDescriptor.MODE_CREATE) != 0) flags |= android.system.OsConstants.O_CREAT;
+        if ((pfdMode & ParcelFileDescriptor.MODE_APPEND) != 0) flags |= android.system.OsConstants.O_APPEND;
+        boolean trunc = wantsTruncate(mode) && (pfdMode & ParcelFileDescriptor.MODE_TRUNCATE) != 0;
+
+        ParcelFileDescriptor pfd;
+        try {
+            java.io.FileDescriptor rawFd = android.system.Os.open(target.getPath(), flags, 0600);
+            try {
+                pfd = ParcelFileDescriptor.dup(rawFd);
+            } finally {
+                try { android.system.Os.close(rawFd); } catch (Exception ignored) {}
+            }
+        } catch (Exception e) {
+            throw new FileNotFoundException(target.getName());
+        }
+
         // fileOf 查过真实路径，但查完到打开之间文件可能被换成指向作用域外的软链（审查 v0.5.7 L8）：
         // 打开以后按 fd 反查它实际是哪个文件，不在作用域里就关掉不给。根目录也按 fd 取，两边写法一致
         try {
             String real = android.system.Os.readlink("/proc/self/fd/" + pfd.getFd()), base = realHome();
-            if (real.equals(base) || real.startsWith(base + "/")) return pfd;
+            // 硬链接不改真实路径：工作区里一个硬链接就能指到凭据文件上，和 Share 一样，普通文件有多个名字就不给（11-04 报告 A9）
+            android.system.StructStat st = android.system.Os.fstat(pfd.getFileDescriptor());
+            boolean linked = android.system.OsConstants.S_ISREG(st.st_mode) && st.st_nlink > 1;
+            // 打开的可能是指向 .claude/settings*.json 的软链：按 fd 的真实路径再挡一次（0.6.10 审计 199-1-01）
+            if (sensitive(new File(real))) throw new FileNotFoundException(Tr.t("这个文件不通过文件访问提供"));
+            if (!linked && (real.equals(base) || real.startsWith(base + "/"))) {
+                if (trunc && android.system.OsConstants.S_ISREG(st.st_mode)) {
+                    android.system.Os.ftruncate(pfd.getFileDescriptor(), 0);
+                }
+                return pfd;
+            }
         } catch (Exception e) { /* 落到下面：查不了也不给 */ }
         try { pfd.close(); } catch (java.io.IOException ignored) {}
         throw new FileNotFoundException("越界：" + docId);
@@ -244,6 +341,7 @@ public final class Docs extends DocumentsProvider {
     public String createDocument(String parentId, String mimeType, String displayName) throws FileNotFoundException {
         File parent = fileOf(parentId);
         if (!parent.isDirectory()) parent = parent.getParentFile();
+        denySensitive(parent);
         String name = safeName(displayName == null || displayName.isEmpty() ? "未命名" : displayName);
         File f = checked(new File(parent, name));
         // 同名已存在就另起名「名字 (1).扩展名」：直接把已有文件交出去，对方一写就把用户的文件冲掉了
@@ -252,6 +350,7 @@ public final class Docs extends DocumentsProvider {
             String alt = dot > 0 ? name.substring(0, dot) + " (" + n + ")" + name.substring(dot) : name + " (" + n + ")";
             f = checked(new File(parent, alt));
         }
+        denySensitive(f);   // 不许在 .claude/ 下新建 settings*.json（0.6.10 审计 199-1-01）
         try {
             if (Document.MIME_TYPE_DIR.equals(mimeType)) {
                 if (!f.mkdirs()) throw new java.io.IOException("建目录失败");
@@ -268,10 +367,20 @@ public final class Docs extends DocumentsProvider {
     @Override
     public void deleteDocument(String docId) throws FileNotFoundException {
         File f = fileOf(docId);
-        if (f.equals(home)) throw new FileNotFoundException("不能删根");
+        denySensitive(f);   // 敏感文件及私有密钥目录本身不给删；普通工作区项目目录照常可删（对齐 v0.8.3）
+        // 用规范路径判根：docId 里的 "."/".." 会让未规范化的 File 不等于 home，从而递归删掉整个工作区
+        try { if (f.getCanonicalFile().equals(home.getCanonicalFile())) throw new FileNotFoundException("不能删根"); }
+        catch (java.io.IOException e) { throw new FileNotFoundException("不能删根"); }
         // 链接只删它本身，别顺着删到链接指向的地方（可能在作用域外）
-        if (isSymlink(f)) f.delete(); else deleteTree(f);
+        // 删不掉要报出去（审查 #105 06-003）：以前不看返回值，删失败也当成功。删了一半的照样通知刷新，让文件管理器看到剩下的
+        boolean ok = isSymlink(f) ? f.delete() || !exists(f) : deleteTree(f);
         changed(f.getParentFile());
+        if (!ok) throw new FileNotFoundException("删除失败：" + f.getName());
+    }
+
+    /** 连悬空链接也算在（File.exists 跟着链接走，悬空的会说不在） */
+    private static boolean exists(File f) {
+        return java.nio.file.Files.exists(f.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
     }
 
     /** 这个目录的内容变了：通知正在看它的文件管理器刷新 */
@@ -280,19 +389,46 @@ public final class Docs extends DocumentsProvider {
         catch (FileNotFoundException ignored) {}
     }
 
-    private static void deleteTree(File f) {
+    /** 全删掉了返回 true；有一项删不掉（或本来就不在之外的失败）返回 false，其余能删的照删 */
+    private static boolean deleteTree(File f) {
+        boolean ok = true;
         if (!isSymlink(f) && f.isDirectory()) {
             File[] kids = f.listFiles();
-            if (kids != null) for (File k : kids) deleteTree(k);
+            if (kids == null) ok = false;
+            else for (File k : kids) ok &= deleteTree(k);
         }
-        f.delete();
+        return (f.delete() || !exists(f)) && ok;
     }
 
     @Override
     public String renameDocument(String docId, String displayName) throws FileNotFoundException {
         File f = fileOf(docId);
+        denySensitive(f);   // 敏感文件本身不许改名交出去；普通工作区项目目录即使含 .claude 子目录也照常可改名（对齐 v0.8.3）
+        if (isClaudeMetaDir(f)) {
+            File cf = f;
+            try { cf = f.getCanonicalFile(); } catch (java.io.IOException ignored) {}
+            if (containsSensitive(cf)) {
+                throw new FileNotFoundException(Tr.t("这个文件不通过文件访问提供"));   // 禁止直接改名含凭据/钩子的 .claude 目录以绕过父目录名匹配
+            }
+        }
         File to = checked(new File(f.getParentFile(), safeName(displayName)));
-        if (f.equals(home) || !f.renameTo(to)) throw new FileNotFoundException("改名失败");
+        denySensitive(to);
+        if (!isSymlink(f) && f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    if (sensitive(new File(to, k.getName()))) throw new FileNotFoundException(Tr.t("这个文件不通过文件访问提供"));
+                }
+            }
+        }
+        try { if (f.getCanonicalFile().equals(home.getCanonicalFile())) throw new FileNotFoundException("改名失败"); }
+        catch (java.io.IOException e) { throw new FileNotFoundException("改名失败"); }
+        if (to.equals(f)) return idOf(f);
+        // 不覆盖同名：以前直接 renameTo，改成已有文件的名字就把那个文件顶掉了（审查 v0.5.20 06-001）。
+        // Files.move 不带 REPLACE_EXISTING：目标在就报错；链接按链接本身挪
+        if (exists(to)) throw new FileNotFoundException("已经有叫这个名字的文件了");
+        try { java.nio.file.Files.move(f.toPath(), to.toPath()); }
+        catch (Exception e) { throw new FileNotFoundException("改名失败"); }
         changed(to.getParentFile());
         return idOf(to);
     }

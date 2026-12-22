@@ -1,4 +1,5 @@
 import { PATHS } from "../gw/config.mjs"; // scripts/test.mjs 先隔离 HOME / fake PREFIX。
+import "./fixtures/uc-baseline.mjs";   // 共用 home 里前面测试留下的 ~/.claude 改动先认下，免得真起一轮时卡在确认卡片
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -35,9 +36,9 @@ fs.writeFileSync(providerFile, JSON.stringify({ active: "custom-managed-test", p
   "custom-managed-test": { label: "Fake bridge", baseUrl: endpoint, apiKey: "fixture-only", authStyle: "bearer", defaultModel: "fixture-model", fallbackModels: [{ id: "fixture-model" }] },
   "custom-managed-other": { label: "Other fixture provider", baseUrl: "https://other-fixture.example.invalid", apiKey: "fixture-other-only", authStyle: "bearer", defaultModel: "fixture-model", fallbackModels: [{ id: "fixture-model" }] },
 } }));
-const previousPaths = { claude: PATHS.claude, loader: PATHS.loader };
+const previousPaths = { claude: PATHS.claude, loader: PATHS.loader, claudeLoader: PATHS.claudeLoader };
 PATHS.claude = process.execPath;
-PATHS.loader = cli;
+PATHS.loader = PATHS.claudeLoader = cli;
 const { startRun } = await import("../gw/run.mjs");
 const { abortRun } = await import("../gw/queue.mjs");
 const { RUNS } = await import("../gw/runs.mjs");
@@ -231,7 +232,7 @@ for (const mode of ["signature-mismatch", "overlong"]) test(`真实配置请求 
   try {
     const body = { endpoint: "https://fixture-upstream.example.invalid/v1", apiKey: "fixture-upstream-key", model: "fixture-model", consent: true };
     // 额外JSON空白使语义上仍是同一份合法输入；只有字节上限能挡住，不能靠字段校验冒充通过。
-    const raw = JSON.stringify(body) + (mode === "overlong" ? " ".repeat(16385) : "");
+    const raw = JSON.stringify(body) + (mode === "overlong" ? " ".repeat(512 * 1024 + 1) : "");
     const outcome = await new Promise((resolve) => {
       const request = http.request(`http://127.0.0.1:${server.address().port}/api/components/openai-bridge/config`, { method: "POST", headers: { "content-type": "application/json" } }, (response) => {
         let text = ""; response.setEncoding("utf8"); response.on("data", (chunk) => { text += chunk; });

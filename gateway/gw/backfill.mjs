@@ -7,10 +7,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { CFG, LAST_LANG, log } from "./config.mjs";
+import { CFG, LAST_LANG, log, tz } from "./config.mjs";
+import { UC_SEALED, ucPending } from "./userconf.mjs";
 import { NEXT, readBody, sendJson } from "./http.mjs";
 import { publish } from "./bus.mjs";
-import { claudeCmd, claudeEnv, currentModelInfo, ensureBridge, killTree, settingsArgs } from "./claude.mjs";
+import { claudeBlocked, claudeCmd, claudeEnv, currentModelInfo, ensureBridge, killTree, settingsArgs } from "./claude.mjs";
+import { sealed } from "./edition.mjs";
 import { isLoginMode } from "./models.mjs";
 import { SETTINGS } from "./settings-store.mjs";
 import { PROVIDER } from "./providers.mjs";
@@ -23,6 +25,9 @@ import { isInjected } from "./integrity.mjs";
 
 const SUM_HEAD = 1000, SUM_TAIL = 1400, OPEN_MAX = 1600, BATCH_CHARS = 48000, BATCH_N = 24;
 const zh = () => /^zh/i.test(LAST_LANG);
+// 给模型看的语言名：以前非英文界面只写「the interface language (es)」，西语 / 日语界面容易被写成英文
+const LANG_NAME = { en: "English", es: "Spanish", fr: "French", ru: "Russian", ar: "Arabic", ja: "Japanese", ko: "Korean", id: "Indonesian" };
+const langName = (l) => (/^zh-(Hant|TW|HK)/i.test(l) ? "Traditional Chinese" : LANG_NAME[String(l).slice(0, 2)] || "English");
 
 // ── 素材 ──
 
@@ -32,7 +37,8 @@ export function digestSummary(text) {
   const k = s.search(/\bSummary:\s*\n/);
   if (k >= 0) s = s.slice(k).replace(/^Summary:\s*/, "");
   if (s.length <= SUM_HEAD + SUM_TAIL) return s.trim();
-  const cw = s.search(/\n\s*\d+\.\s*(Current Work|当前工作)/i);
+  // 空白只能在同一行内：\s* 跨行时，一长串换行会让正则平方级回溯，补档点一下就把网关冻住（审查 11-05）
+  const cw = s.search(/\n[ \t\u3000]{0,8}\d+\.[ \t\u3000]*(Current Work|当前工作)/i);
   const tail = cw >= 0 ? s.slice(cw, cw + SUM_TAIL) : s.slice(-SUM_TAIL);
   return (s.slice(0, SUM_HEAD) + "\n…\n" + tail).trim();
 }
@@ -128,7 +134,7 @@ export function systemPrompt() {
 题名规则：说清这一章干了什么事，用动宾结构（如「补齐 9 家厂商官方接口」「排查终端密钥 401」）；不超过 20 个字；用中文，专有名词、版本号、命令名照原样；不写问候语、日期、「对话」「会话」「讨论」这类空泛词、emoji，结尾不加标点。相邻两章干的是同一件事也各起各的，体现进展。
 只输出一个 JSON 对象，键是章号，值是题名，例如 {"3":"定稿脉络建档规范","4":"实现脉络页地图"}。不要别的文字。`
     : `You title chapters of sessions in a coding-assistant app. A session ends a chapter each time it is compacted. For each chapter you get the compaction summary written when it ended (it covers all work so far; the "Current Work" part is what this chapter ended on), or, for a chapter still open, the user's prompts in it.
-Title rules: say what was done in this chapter as a verb phrase ("Add official endpoints for 9 vendors", "Debug terminal key 401"); at most 60 characters; write in ${LAST_LANG.startsWith("en") ? "English" : "the interface language (" + LAST_LANG + ")"}; keep product names, versions and commands as-is; no greetings, dates, vague words like "chat"/"session"/"discussion", emoji, or trailing punctuation. Adjacent chapters on the same thing still get distinct titles that show progress.
+Title rules: say what was done in this chapter as a verb phrase ("Add official endpoints for 9 vendors", "Debug terminal key 401"); at most 60 characters; write in ${langName(LAST_LANG)}; keep product names, versions and commands as-is; no greetings, dates, vague words like "chat"/"session"/"discussion", emoji, or trailing punctuation. Adjacent chapters on the same thing still get distinct titles that show progress.
 Output only one JSON object mapping chapter number to title, e.g. {"3":"Finalize the archive spec","4":"Build the lineage map"}. No other text.`;
 }
 
@@ -158,7 +164,12 @@ export function parseTitles(text) {
 
 const WORK = path.join(CFG.home, ".cache", "ccapp-backfill");
 /** 问一次。o.provider / o.model：自动起名用对话那家（autotitle.mjs）；不给就是补档，走全局默认、子进程挂在 JOB 上好停 */
-export function ask(prompt, o = {}) {
+export async function ask(prompt, o = {}) {
+  // 起 claude 就会加载用户级配置：有没确认的改动先别起（发行版亦核 UC_SEALED，与 run.mjs 对齐）
+  if (ucPending(sealed() ? UC_SEALED : null)) return { error: tz("Claude Code 的用户级配置有改动还没确认。先发一条消息，在弹出的卡片里确认后再试。") };
+  const blocked = await claudeBlocked();
+  if (blocked) return { error: blocked };
+  if (!o.provider && JOB.stop) return { error: "stopped" };   // 核验那一下里用户点了停止：别再起（调用方先看 JOB.stop，这条不记错）
   return new Promise((resolve) => {
     fs.mkdirSync(WORK, { recursive: true });
     const P = o.provider || PROVIDER, own = !o.provider;
@@ -173,6 +184,8 @@ export function ask(prompt, o = {}) {
     child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { err += d; });
     child.on("error", (e) => fin({ error: e.message }));
+    // claude 刚起就退出时，写提示可能撞上 EPIPE：没人接的 error 会被 crashguard 当成「上游管道断了」让整个网关退出（0.6.9 审计 P1-5，v4pro 复核）
+    child.stdin.on("error", () => {});
     child.on("close", () => {
       let j = null; try { j = JSON.parse(out.trim().split("\n").pop()); } catch {}
       if (!j) return fin({ error: (err || out).trim().slice(-300) || "no output" });
@@ -225,7 +238,10 @@ async function runSession(t) {
         const v = validateTitle(got[it.n], LAST_LANG);
         if (!v.ok) { fix[it.n] = { title: got[it.n] || "", errors: v.errors }; next.push(it); continue; }
         const w = await fileChapter(t.id, { title: v.title, chapter: it.n, by: "backfill" });
-        if (w.ok) JOB.ok++; else JOB.failed++;
+        // 预检查之后、提交之前有人起了名（#124-2）：fileChapter 同步段会拒绝，这里按「跳过」算，不算失败
+        if (w.ok) JOB.ok++;
+        else if ((w.errors || []).includes("chapter already titled")) JOB.skipped++;
+        else JOB.failed++;
         JOB.done++;
       }
       todo = next;

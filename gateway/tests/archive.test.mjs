@@ -109,7 +109,20 @@ test("命令行 cc-archive：带本轮编号交档，网关认出会话；不合
   const { RUNS } = await import("../gw/runs.mjs");
   const sid = session(4, 1);
   RUNS.set("run-arch-1", { id: "run-arch-1", sessionId: sid });
-  const srv = http.createServer((req, res) => { const u = new URL(req.url, "http://127.0.0.1"); routeArchive(req, res, u, u.pathname); });
+  const { toolProof, localAddr, BOOT, sigOk } = await import("../gw/access.mjs");
+  let sawToken = false;
+  // 和 server.mjs 一样答 /__proof：cc-archive 先确认对面是真网关才交令牌（11-03 审查 L-6）。
+  // 照应用里的样子答：界面那条证明用应用随机数派生的钥匙，终端工具算不出（这里给一串对不上的），工具只能走 for=tool（11-04）
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/__proof") { res.writeHead(200); return res.end(u.searchParams.get("for") === "tool" ? toolProof(u.searchParams.get("n"), localAddr(req)) : BOOT + " " + "f".repeat(64)); }
+    // 和网关的鉴权一样核 sig2（含请求体哈希）；令牌原文一律不该出现
+    if (req.headers["x-cc-token"]) sawToken = true;
+    const b = String(req.headers["x-cc-body"] || "");
+    if (!sigOk(req.headers["x-cc-sig"], req.url, { method: req.method, local: localAddr(req), body: b })) { res.writeHead(403); return res.end("{}"); }
+    req.ccBodySha = b;
+    routeArchive(req, res, u, u.pathname);
+  });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const port = srv.address().port;
   const cli = path.join(HERE, "..", "archive", "cc-archive.mjs");
@@ -122,8 +135,28 @@ test("命令行 cc-archive：带本轮编号交档，网关认出会话；不合
   const r2 = await run("--title", "审 GPU 驱动组件");
   assert.equal(r2.code, 0, r2.o);
   assert.match(r2.o, /filed .*·1: 审 GPU 驱动组件/);
+  assert.equal(sawToken, false, "交档请求带了令牌原文");
   srv.close();
   RUNS.delete("run-arch-1");
+  // 冒牌的（端口上是别的监听者）：答不出 /__proof，令牌一个字节都不给它
+  let leaked = false;
+  const fake = http.createServer((req, res) => { if (req.headers["x-cc-token"]) leaked = true; res.writeHead(200); res.end("x y"); });
+  await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+  const r3 = await new Promise((r) => { const c = spawn(process.execPath, [cli, "--title", "审 GPU 驱动组件"], { env: { ...env, CCAPP_GW_PORT: String(fake.address().port) } }); let o = ""; c.stderr.on("data", (d) => (o += d)); c.on("close", (code) => r({ code, o })); });
+  fake.close();
+  assert.equal(r3.code, 2, r3.o);
+  assert.equal(leaked, false, "令牌发给了冒牌网关");
+  // 冒牌的不回话 / 回一大串不收尾：命令要判失败退出，不能一直挂着（DeepSeek 复核 11-03）
+  for (const mode of ["silent", "flood"]) {
+    const bad = http.createServer((req, res) => { if (req.headers["x-cc-token"]) leaked = true; if (mode === "flood") { res.writeHead(200); res.write("x".repeat(8192)); } });
+    await new Promise((r) => bad.listen(0, "127.0.0.1", r));
+    const t0 = Date.now();
+    const r4 = await new Promise((r) => { const c = spawn(process.execPath, [cli, "--title", "审 GPU 驱动组件"], { env: { ...env, CCAPP_GW_PORT: String(bad.address().port) } }); let o = ""; c.stderr.on("data", (d) => (o += d)); c.on("close", (code) => r({ code, o })); });
+    bad.closeAllConnections(); bad.close();
+    assert.equal(r4.code, 2, mode + " " + r4.o);
+    assert.ok(Date.now() - t0 < 20000, mode + " 等太久");
+    assert.equal(leaked, false, mode + " 令牌发给了冒牌网关");
+  }
 });
 
 test("杂项：AI 交档带 misc 归进去；用户移出后 AI 再带也不动；会话列表带档号和杂项标记", async () => {
@@ -145,6 +178,29 @@ test("杂项：AI 交档带 misc 归进去；用户移出后 AI 再带也不动�
   assert.equal(s.no, null);
 });
 
+test("杂项门槛：AI 标的杂项只对小会话算数，压缩过或超过 512 KB 就不算；用户归入的照旧（11-03）", async () => {
+  const { fileChapter, setMisc, archiveView } = await import("../gw/archive.mjs");
+  const { listSessions } = await import("../gw/sessions.mjs");
+  const { lineageGraph } = await import("../gw/lineage.mjs");
+  // 会话列表只读脉络的缓存（不等刷新），所以先让弹层刷一次索引，再看列表
+  const misc = async (sid) => { const v = (await archiveView(sid)).misc; return [listSessions().find((x) => x.id === sid).misc, v, (await lineageGraph()).nodes.find((n) => n.id === sid).misc]; };
+  const small = session(2, 0);
+  await fileChapter(small, { title: "试一下新模型", misc: true });
+  assert.deepEqual(await misc(small), [true, true, true], "小会话：AI 标了就算");
+  // 压缩过一次：第一轮被判成杂项，后来干成了正经活
+  const grown = session(4, 1);
+  assert.equal((await fileChapter(grown, { title: "调查本机反诈进程", misc: true, chapter: 1 })).ok, true);
+  assert.deepEqual(await misc(grown), [false, false, false], "压缩过：AI 的标记不算");
+  // 没压缩、但记录超过 512 KB
+  const big = session(2, 0);
+  await fileChapter(big, { title: "写调查报告", misc: true });
+  fs.appendFileSync(path.join(proj, big + ".jsonl"), JSON.stringify({ type: "user", uuid: crypto.randomUUID(), sessionId: big, timestamp: new Date(T0 + 9e6).toISOString(), message: { role: "user", content: "x".repeat(600 * 1024) } }) + "\n");
+  assert.deepEqual(await misc(big), [false, false, false], "超过 512 KB：AI 的标记不算");
+  // 用户自己归入的大会话照旧在杂项
+  setMisc(grown, true);
+  assert.deepEqual(await misc(grown), [true, true, true], "用户归入的不受门槛影响");
+});
+
 test("脉络弹层：分叉出来的会话带来源（标题、方式、分叉时间），原会话没有来源", async () => {
   const { archiveView } = await import("../gw/archive.mjs");
   const { forkSession } = await import("../gw/sessionops.mjs");
@@ -157,4 +213,17 @@ test("脉络弹层：分叉出来的会话带来源（标题、方式、分叉�
   assert.equal(v.parent.title, "问题 0");
   assert.ok(v.parent.ts > 0);
   assert.equal((await archiveView(sid)).parent, null);
+});
+
+test("补档不能盖掉等待期间先提交的题名（#124-2）", async () => {
+  const { fileChapter, archiveView } = await import("../gw/archive.mjs");
+  const sid = session(4, 1);
+  // 用户先起名并锁定（补档在 await 前看到的是空题名，回来时这行已经落盘）
+  assert.equal((await fileChapter(sid, { title: "用户起的名字", chapter: 1, by: "user" })).ok, true);
+  const b = await fileChapter(sid, { title: "补档起的名字", chapter: 1, by: "backfill" });
+  assert.equal(b.ok, false, "补档是最弱来源，已有题名就不盖");
+  const ch = (await archiveView(sid)).chapters.find((c) => c.n === 1);
+  assert.equal(ch.title, "用户起的名字");
+  assert.equal(ch.by, "user");
+  assert.equal(ch.locked, true);
 });

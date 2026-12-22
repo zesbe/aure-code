@@ -7,6 +7,7 @@ import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
 import { pget, ghProxy } from "../gw/pget.mjs";
+import { writeAll } from "../gw/bigfile.mjs";
 
 const CURL = path.join(process.env.CCAPP_PREFIX, "bin", "curl");
 const DIR = fs.mkdtempSync(path.join(process.env.CCAPP_TMP, "pget-"));
@@ -105,8 +106,46 @@ test("取消：返回非空错误，.part 和 .seg 留着好续传", async () =>
   assert.equal(fs.existsSync(f + ".seg"), true);
 });
 
-test("ghProxy：只改写 github.com 的地址", () => {
-  assert.equal(ghProxy("https://github.com/a/b/releases/download/x/y.tgz"), "https://gh-proxy.com/github.com/a/b/releases/download/x/y.tgz");
-  assert.equal(ghProxy("https://dl.cccodroid.net/x"), "");
-  assert.equal(ghProxy(""), "");
+test("ghProxy：默认关闭；显式开启时只改写 github.com 的地址", () => {
+  assert.equal(ghProxy("https://github.com/a/b/releases/download/x/y.tgz"), "");
+  assert.equal(ghProxy("https://github.com/a/b/releases/download/x/y.tgz", true), "https://gh-proxy.com/github.com/a/b/releases/download/x/y.tgz");
+  assert.equal(ghProxy("https://dl.cccodroid.net/x", true), "");
+  assert.equal(ghProxy("", true), "");
+});
+
+test("curl 起不来：返回错误，不留未处理的 error 把网关带走（#102 04-006）", async () => {
+  const f = fresh("nocurl.part");
+  const err = await pget({ curl: path.join(DIR, "no-such-curl"), url: URL_, file: f, total: DATA.length });
+  assert.match(err, /ENOENT/);
+});
+
+test("写盘失败：返回错误，别把网关带走（#121-2）", async (t) => {
+  reset("range");
+  const f = fresh("diskerr.part");
+  const origOpen = fs.promises.open;
+  const m = t.mock.method(fs.promises, "open", async function (...args) {
+    const fh = await origOpen.apply(fs.promises, args);
+    const origWrite = fh.write.bind(fh);
+    fh.write = async function (b, off, len, pos) {
+      if (typeof pos === "number") throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+      return origWrite(b, off, len, pos);
+    };
+    return fh;
+  });
+  try {
+    const err = await pget({ curl: CURL, url: URL_, file: f, total: DATA.length });
+    assert.match(err, /ENOSPC|写盘/);
+  } finally { m.mock.restore(); }
+});
+
+test("writeAll 写满为止：底层短写不会把半截当成写完", () => {
+  const f = path.join(DIR, "short-write.bin");
+  const fd = fs.openSync(f, "w+");
+  const orig = fs.writeSync;
+  try {
+    fs.writeSync = (d, b, off, len, pos) => orig(d, b, off, Math.min(3, len), pos);
+    writeAll(fd, Buffer.from("0123456789"), 0);
+  } finally { fs.writeSync = orig; fs.closeSync(fd); }
+  assert.equal(fs.readFileSync(f, "utf8"), "0123456789");
+  fs.rmSync(f, { force: true });
 });

@@ -13,12 +13,14 @@ import { startManagedUiServer, REMOVAL_ERROR, CONFIG_ERROR, FAKE_OLD_KEY, FAKE_N
 // Fixed contract, independently checked against the real dispatcher and frontend source (never import gateway).
 const CONFIG_ROUTE = "/api/components/openai-bridge/config";
 const MODELS_ROUTE = "/api/components/openai-bridge/models";
+const REPAIR_ROUTE = "/api/components/openai-bridge/repair";
 const routeSource = await fs.readFile(new URL("../gateway/gw/components.mjs", import.meta.url), "utf8");
 const configSource = await fs.readFile(new URL("../gateway/web/app/bridge-config.js", import.meta.url), "utf8");
 assert.ok(routeSource.includes('p === "' + CONFIG_ROUTE + '"'), "real gateway dispatcher exposes the fixed configuration route");
 assert.match(configSource, /const\s+API\s*=\s*"\/api\/components\/openai-bridge\/config"\s*[,;]/, "frontend must target the real gateway route, not a self-consistent mock alias");
 assert.ok(routeSource.includes('p === "' + MODELS_ROUTE + '"'), "real gateway exposes the fixed model-list route");
 assert.ok(configSource.includes('"' + MODELS_ROUTE + '"'), "model list must use the actual gateway route");
+assert.ok(routeSource.includes('p === "' + REPAIR_ROUTE + '"') && configSource.includes('"' + REPAIR_ROUTE + '"'), "repair UI must use the fixed authenticated component route");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(fn, label, timeout = 8000) {
@@ -72,7 +74,11 @@ const ok = (name, detail) => { results.push({ name, detail }); console.log(`PASS
 const q = JSON.stringify;
 try {
   fixture = await startManagedUiServer();
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CCAPP_")));
+  const LOADER_SHIM_VARS = new Set(["CCAPP_EXEC", "CCAPP_NATIVE_LIB", "CCAPP_LD", "CCAPP_BIONIC_PRELOAD", "CCAPP_GLIBC_PRELOAD", "CCAPP_LOADER_BIN", "CCAPP_LOADER_RUN", "CCAPP_SHELL"]);
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CCAPP_") || LOADER_SHIM_VARS.has(k)));
+  if (clean.PATH && process.env.CCAPP_LOADER_BIN) {
+    clean.PATH = clean.PATH.split(":").filter((p) => p && p !== process.env.CCAPP_LOADER_BIN).join(":");
+  }
   const profile = path.join(tmp, "profile");
   browser = spawn(process.env.CHROMIUM_BIN || "chromium-headless", [
     "--headless=new", "--disable-gpu", "--disable-dev-shm-usage",
@@ -88,7 +94,7 @@ try {
   const portFile = path.join(profile, "DevToolsActivePort");
   const port = await until(async () => {
     if (launchError) throw launchError;
-    if (browser.exitCode !== null) throw new Error(`Chromium exited (${browser.exitCode}): ${stderr}`);
+    if (browser.exitCode !== null || browser.signalCode !== null) throw new Error(`Chromium exited (${browser.exitCode ?? browser.signalCode}): ${stderr}`);
     try { return Number((await fs.readFile(portFile, "utf8")).split("\n")[0]); } catch { return false; }
   }, "Chromium CDP startup", 12000);
   const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -172,6 +178,60 @@ try {
   await key("Escape");
   await until(() => cdp.eval("document.querySelector('#set-ov').classList.contains('hidden')"), "desktop settings closes");
   ok("desktop settings", "category selection; keyboard focus stays in modal; Escape closes");
+
+  // #277 sidebar Web entries: real form controls and navigation, still against in-memory /api/ui only.
+  await cdp.eval("__cc.openPage('settings')");
+  await until(() => cdp.eval(visible("#wt-add")), "Web entry settings");
+  await click("#wt-add");
+  await fill("#wt-name", "GrokBot");
+  await fill("#wt-url", "javascript:alert(1)");
+  await click("#wt-save");
+  await until(() => cdp.eval(visible("#wt-error")), "unsafe Web entry rejected in form");
+  assert.equal(await cdp.eval("document.querySelector('#wt-list .wt-item')"), null, "unsafe entry never reaches the list");
+  assert.equal(fixture.state.ui.webTools, undefined, "unsafe entry never reaches the backend");
+  await fill("#wt-url", "http://127.0.0.1:8790/");
+  await click("#wt-save");
+  await until(() => fixture.state.ui.webTools?.length === 1, "valid Web entry saved");
+  assert.equal(fixture.state.ui.webTools[0].url, "http://127.0.0.1:8790/");
+  assert.equal(fixture.state.ui.webTools[0].name, "GrokBot");
+  await until(() => cdp.eval(visible('#side-web-tools [data-web-tool]')), "sidebar Web entry appears");
+  assert.ok(await cdp.eval("document.querySelector('#side-new').compareDocumentPosition(document.querySelector('#side-web-tools')) & Node.DOCUMENT_POSITION_FOLLOWING"), "entries sit below New chat");
+  await key("Escape");
+  await until(() => cdp.eval("document.querySelector('#set-ov').classList.contains('hidden')"), "settings closes before sidebar navigation");
+  await cdp.eval("window.__wtOpened=[]; window.CCApp={openWebTool:(u)=>__wtOpened.push(u)};");
+  await click('#side-web-tools [data-web-tool]');
+  assert.deepEqual(await cdp.eval("window.__wtOpened"), ["http://127.0.0.1:8790/"], "entry uses the isolated native opener");
+  await cdp.call("Page.addScriptToEvaluateOnNewDocument", { source: "window.__wtOpened=[];window.CCApp={openWebTool:(u)=>__wtOpened.push(u)};" });
+  await cdp.call("Page.reload", { ignoreCache: true });
+  await until(() => cdp.eval("!!(window.__cc && __cc.srv.connected && __cc.state.settings && __cc.state.sessions.length === 2)"), "Web entry reload boot");
+  await until(() => cdp.eval(visible('#side-web-tools [data-web-tool]')), "Web entry survives reload");
+  await cdp.eval("__cc.openPage('settings')");
+  await until(() => cdp.eval(visible("#wt-add")), "Web entry settings after reload");
+  await click("#wt-add");
+  await fill("#wt-name", "Status");
+  await fill("#wt-url", "https://example.com");
+  await click("#wt-save");
+  await until(() => fixture.state.ui.webTools?.length === 2, "second Web entry saved");
+  const firstId = fixture.state.ui.webTools[0].id, secondId = fixture.state.ui.webTools[1].id;
+  await click('.wt-item:nth-child(2) [data-wt-action="up"]');
+  await until(() => fixture.state.ui.webTools?.[0]?.id === secondId, "Web entry reorder saved");
+  assert.deepEqual(await cdp.eval("[...document.querySelectorAll('#side-web-tools [data-web-tool]')].map(b=>b.dataset.webTool)"), [secondId, firstId], "sidebar follows entry order");
+  await click('.wt-item:nth-child(1) [data-wt-action="edit"]');
+  await fill("#wt-name", "Status 2");
+  await fill("#wt-url", "https://example.org/console");
+  await click("#wt-save");
+  await until(() => fixture.state.ui.webTools?.[0]?.name === "Status 2", "Web entry edit saved");
+  assert.equal(fixture.state.ui.webTools[0].url, "https://example.org/console");
+  await click('.wt-item:nth-child(1) [data-wt-enabled]');
+  await until(() => fixture.state.ui.webTools?.[0]?.enabled === false, "Web entry disabled");
+  assert.deepEqual(await cdp.eval("[...document.querySelectorAll('#side-web-tools [data-web-tool]')].map(b=>b.dataset.webTool)"), [firstId], "disabled entry leaves sidebar");
+  await click('.wt-item:nth-child(1) [data-wt-action="del"]');
+  await until(() => fixture.state.ui.webTools?.length === 1, "Web entry deleted");
+  await click('.wt-item:nth-child(1) [data-wt-action="del"]');
+  await until(() => fixture.state.ui.webTools === null, "last Web entry deleted");
+  assert.equal(await cdp.eval("document.querySelector('#side-web-tools').classList.contains('hidden')"), true, "empty entry nav is hidden");
+  await key("Escape");
+  ok("sidebar Web entries", "unsafe URL rejected; isolated opener; add/edit/reorder/disable/delete and reload persistence");
 
   await openExt();
   fixture.resetComponent({ state: "removing" });
@@ -261,12 +321,12 @@ try {
   const existing = await cdp.eval("({ key: document.querySelector('#bc-key').value, type: document.querySelector('#bc-key').type, count: document.querySelectorAll('#bc-form input:not([type=checkbox])').length, active: document.activeElement?.id, hint: document.querySelector('#bc-key-hint').innerText })");
   assert.equal(existing.key, "", "old API key never returns to input");
   assert.equal(existing.type, "password");
-  assert.equal(existing.count, 3, "only endpoint/key/model inputs are shown");
+  assert.equal(existing.count, 4, "endpoint/key/model plus per-model context input are shown");
   assert.notEqual(existing.active, "bc-key", "opening configuration does not automatically focus key input");
   assert.match(existing.hint, /blank|unchanged|留空|保持/i);
   assert.equal(fixture.state.configResponses.some((s) => s.includes(FAKE_OLD_KEY)), false, "GET response excludes old key");
   assert.equal(await cdp.eval(`document.documentElement.outerHTML.includes(${q(FAKE_OLD_KEY)})`), false, "old key not present in page DOM");
-  ok("bridge config entry and existing key privacy", "original card, Configure left of Uninstall, three fields in Extensions, old key absent/masked");
+  ok("bridge config entry and existing key privacy", "original card, Configure left of Uninstall, per-model window editor in Extensions, old key absent/masked");
 
   // Invalid API paths/credentials/model must not reach any POST or remote inference endpoint.
   const initialSaves = fixture.state.configRequests.length;
@@ -307,7 +367,7 @@ try {
   fixture.state.configDelay = 0;
   assert.equal(Object.hasOwn(fixture.state.configRequests.at(-1), "apiKey"), false, "blank key omits replacement secret");
   assert.equal(fixture.state.config.apiKey, FAKE_OLD_KEY, "same-origin blank key retains old secret only on server");
-  assert.match(await cdp.eval("document.querySelector('#bc-saved').innerText"), /not (?:been )?tested|未测试|未验证/i);
+  assert.match(await cdp.eval("document.querySelector('#bc-saved').innerText"), /not (?:been )?tested|untested|未测试|未验证/i);
   assert.equal(await cdp.eval("document.querySelector('#bc-key').value"), "");
   await unchanged();
   ok("bridge local-only save and unchanged session", "blank key retained server-side, duplicate controls disabled, remote untested, existing session unchanged");
@@ -317,10 +377,46 @@ try {
   fixture.state.configMode = "not-ready";
   await click("#bc-save");
   await until(() => cdp.eval(visible("#bc-saved")), "saved but local bridge not ready");
-  assert.match(await cdp.eval("document.querySelector('#bc-local-state').innerText"), /not ready|isn't ready|isn’t ready|尚未就绪/i);
+  assert.match(await cdp.eval("document.querySelector('#bc-local-state').innerText"), /not ready|isn't ready|isn’t ready|未就绪|尚未就绪/i);
   assert.equal(await cdp.eval("document.querySelector('#bc-use').disabled"), true, "local startup failure cannot create usable session");
   await unchanged();
   ok("bridge saved versus local readiness", "not-ready is explicit and new-session action disabled; remote remains untested");
+
+  fixture.state.configMode = "success";
+  fixture.state.config.localError = "RECOVERY_EXHAUSTED";
+  fixture.state.config.local = { state: "ready" }; // 故意让残存服务健康，锁仍必须优先阻断。
+  await configClose(); await configOpen(true);
+  const recoveryNotice = await cdp.eval("document.querySelector('#bc-notice').innerText");
+  assert.match(recoveryNotice, /恢复|recovery/i);
+  assert.match(recoveryNotice, /修改配置不会解除|configuration.*(?:not|won't|won’t).*clear/i);
+  assert.equal(await cdp.eval("document.querySelector('#bc-use').disabled"), true);
+  for (let i = 0; i < 3; i++) {
+    await click('#bridge-config-panel [data-bc="edit"]'); await click("#bc-save");
+    await until(() => cdp.eval(visible("#bc-saved")), "recovery-locked save stays configured");
+    assert.equal(await cdp.eval("document.querySelector('#bc-notice').innerText"), recoveryNotice);
+    assert.equal(await cdp.eval("document.querySelector('#bc-use').disabled"), true);
+    await unchanged();
+  }
+  delete fixture.state.config.localError;
+  ok("bridge recovery fault read and repeated saves", "residual health never overrides fault; three saves keep diagnosis and disable use; no reset operation");
+
+  for (const code of ["RECOVERY_EXHAUSTED", "PATCH_VERIFICATION_FAILED", "COMPONENT_DISABLED", "COMPONENT_UNAVAILABLE", "UPDATE_REQUIRED", "LOCAL_START_FAILED", "provider_save_failed"]) {
+    await configClose(); fixture.state.configMode = "success"; await configOpen(true);
+    assert.equal(await cdp.eval("document.querySelector('#bc-service-state').innerText"), await cdp.eval("I18N.t('已就绪')"));
+    await click('#bridge-config-panel [data-bc="edit"]');
+    fixture.state.configMode = code === "provider_save_failed" ? "provider-save-error" : "save-fault:" + code;
+    const n = fixture.state.configRequests.length;
+    await click("#bc-save"); await until(() => fixture.state.configRequests.length === n + 1, "failed save POST");
+    await until(() => cdp.eval("document.querySelector('#bc-save').disabled === false"), "failed save unlocks");
+    assert.equal(await cdp.eval("document.querySelector('#bc-service-state').innerText"), await cdp.eval("I18N.t(" + q(code === "provider_save_failed" ? "未确认" : "不可用于新会话") + ")"));
+    assert.equal(await cdp.eval("document.querySelector('#bc-config-state').innerText"), await cdp.eval("I18N.t('未确认')"));
+    assert.equal(await cdp.eval("document.querySelector('#bc-use').disabled"), true);
+    assert.equal(await cdp.eval(visible("#bc-form")), true);
+    assert.equal(await cdp.eval(`document.querySelector('#bridge-config-panel').innerText.includes(${q(CONFIG_ERROR)})`), false);
+    await unchanged();
+  }
+  fixture.state.configMode = "success"; await configClose(); await configOpen(true);
+  ok("bridge failed save invalidates old readiness", "healthy GET then six local faults/partial provider-save failure never retains ready; draft remains, no reset or new-session action");
 
   await click('#bridge-config-panel [data-bc="edit"]');
   await fill("#bc-model", "synthetic-retry-model");
@@ -340,14 +436,76 @@ try {
   await configClose();
   fixture.state.configMode = "get-error";
   await click(configure);
-  await until(() => cdp.eval("document.querySelector('#bc-notice').innerText.length > 0 && document.querySelector('#bridge-config-panel').getAttribute('aria-busy') === 'false'"), "configuration read failure notice");
+  await until(() => cdp.eval(visible("#bc-issue")), "configuration read failure card");
   assert.equal(await cdp.eval(visible("#bc-form")), false);
+  assert.equal(await cdp.eval("document.querySelector('#bc-service-state').innerText"), await cdp.eval("I18N.t('未确认')"));
   await configClose();
-  ok("bridge configuration error states", "HTTP 503/409/field rejection retain form; read failure clear; no secret/server diagnostic echo");
+  ok("bridge configuration error states", "HTTP 503/409/field rejection retain form; read failure has explicit read-only retry; no secret/server diagnostic echo");
+
+  for (const mode of ["get-conflict", "get-provider-conflict", "get-model-conflict", "get-private-check"]) {
+    fixture.state.configMode = mode;
+    const posts = fixture.state.configRequests.length, modelCalls = fixture.state.modelsRequests.length;
+    await click(configure); await until(() => cdp.eval(visible("#bc-issue")), "specific consistency issue card");
+    assert.equal(await cdp.eval(visible("#bc-form")), false);
+    assert.equal(await cdp.eval(visible("#bc-notice")), false, "do not duplicate the warning in a red wall of text");
+    assert.equal(await cdp.eval("document.querySelector('#bc-config-state').innerText"), await cdp.eval("I18N.t('未通过')"));
+    assert.equal(await cdp.eval("document.querySelector('#bc-service-state').innerText"), await cdp.eval("I18N.t('未确认')"), "a read conflict cannot prove the service stopped");
+    const code = await cdp.eval("document.querySelector('#bc-issue-code').innerText");
+    assert.equal(code, "RUNTIME_CONFLICT · " + (mode === "get-provider-conflict" ? "APP_PROVIDER" : mode === "get-model-conflict" ? "MODEL_LIST" : "UNKNOWN"));
+    if (mode === "get-model-conflict") assert.equal(await cdp.eval("document.querySelector('#bc-issue-detail').innerText"), await cdp.eval("I18N.t('已保存的模型列表格式或内容不一致。')"));
+    assert.equal(await cdp.eval("document.querySelector('#bc-backup-help').open"), false);
+    assert.equal(await cdp.eval(`document.querySelector('#bridge-config-panel').innerText.includes(${q(CONFIG_ERROR)})`), false);
+    assert.equal(await cdp.eval("document.querySelector('#bc-key').value"), "");
+    await click("#bc-backup-help summary");
+    assert.equal(await cdp.eval("document.querySelector('#bc-backup-help').open"), true);
+    const body = await cdp.eval("document.querySelector('#bc-backup-help').innerText");
+    assert.match(body, /chat history|conversations|聊天记录/i);
+    fixture.state.configMode = "success";
+    const reads = fixture.state.requests.filter(r => r.path === CONFIG_ROUTE && r.method === "GET").length;
+    await click("#bc-check-again"); await until(() => cdp.eval(visible("#bc-saved")), "read-only recheck recovers saved view");
+    assert.equal(fixture.state.requests.filter(r => r.path === CONFIG_ROUTE && r.method === "GET").length, reads + 1);
+    assert.equal(fixture.state.configRequests.length, posts); assert.equal(fixture.state.modelsRequests.length, modelCalls);
+    assert.equal(await cdp.eval(visible("#bc-issue")), false); await unchanged(); await configClose();
+  }
+  ok("bridge configuration checks and read-only retry", "legacy unknown/specific App mapping/private diagnostic; states are separate, backup scoped and collapsed, one GET recheck, no writes or upstream calls");
+
+  fixture.state.configMode = "get-model-conflict"; const repairsBefore = fixture.state.repairRequests.length;
+  await click(configure); await until(() => cdp.eval(visible("#bc-repair")), "repair guidance available");
+  assert.equal(fixture.state.repairRequests.length, repairsBefore, "opening never automatically checks or repairs");
+  const configPostsBeforeRepair = fixture.state.configRequests.length, modelCallsBeforeRepair = fixture.state.modelsRequests.length;
+  await click("#bc-repair-inspect"); await until(() => cdp.eval(visible("#bc-repair-plan")), "explicit repair inspection offers plan");
+  assert.equal(fixture.state.repairRequests.length, repairsBefore + 1); assert.equal(fixture.state.repairRequests.at(-1).action, "inspect");
+  assert.equal(await cdp.eval("document.querySelector('#bridge-config-panel').innerText.includes('" + "e".repeat(48) + "')"), false, "repair ticket is not rendered");
+  await click("#bc-repair-cancel"); assert.equal(await cdp.eval(visible("#bc-repair-plan")), false);
+  assert.equal(fixture.state.repairRequests.length, repairsBefore + 1, "cancel makes no apply request");
+  await click("#bc-repair-inspect"); await until(() => cdp.eval(visible("#bc-repair-plan")), "fresh plan before apply");
+  await click("#bc-repair-apply"); await until(() => cdp.eval(visible("#bc-saved")), "confirmed metadata sync rechecks status");
+  assert.ok(await cdp.eval(visible("#bc-notice")), "confirmed repair success receipt stays visible after status refresh");
+  assert.deepEqual(fixture.state.repairRequests.slice(repairsBefore).map(r => r.action), ["inspect", "inspect", "apply"]);
+  assert.equal(fixture.state.configRequests.length, configPostsBeforeRepair); assert.equal(fixture.state.modelsRequests.length, modelCallsBeforeRepair);
+  await unchanged(); await configClose();
+  fixture.state.configMode = "get-model-conflict"; fixture.state.repairMode = "REPAIR_UNAVAILABLE";
+  await click(configure); await until(() => cdp.eval(visible("#bc-repair")), "non-repairable guidance");
+  await click("#bc-repair-inspect"); await until(() => cdp.eval("document.querySelector('#bc-repair-status').textContent.length > 0 && document.querySelector('#bc-repair-steps').open"), "manual steps instead of unsafe repair");
+  assert.equal(await cdp.eval(visible("#bc-repair-plan")), false);
+  assert.equal(await cdp.eval(`document.querySelector('#bridge-config-panel').innerText.includes(${q(CONFIG_ERROR)})`), false);
+  await configClose(); fixture.state.repairMode = "success"; fixture.state.configMode = "success";
+  ok("bridge confirmed App metadata repair", "explicit inspect/plan/cancel/confirm, one apply plus read-only status refresh; unsafe state gets steps, no inference or configuration POST");
+  fixture.state.configMode = "get-model-conflict"; fixture.state.repairMode = "REPAIR_PARTIAL";
+  await click(configure); await until(() => cdp.eval(visible("#bc-repair")), "partial repair setup");
+  await click("#bc-repair-inspect"); await until(() => cdp.eval(visible("#bc-repair-plan")), "partial repair plan");
+  const partialReads = fixture.state.requests.filter(r => r.path === CONFIG_ROUTE && r.method === "GET").length;
+  await click("#bc-repair-apply"); await until(() => cdp.eval("document.querySelector('#bc-repair-steps').open && !document.querySelector('#bc-saved').classList.contains('hidden')"), "partial commit readonly status refresh");
+  assert.equal(fixture.state.requests.filter(r => r.path === CONFIG_ROUTE && r.method === "GET").length, partialReads + 1);
+  assert.ok(await cdp.eval(visible("#bc-repair-status")), "partial commit receipt is visible");
+  assert.equal(await cdp.eval(`document.querySelector('#bc-repair-status').innerText`), await cdp.eval(`I18N.t(${q("接口已写入，但映射未完成，请重新检查状态。")})`));
+  assert.equal(await cdp.eval(`document.querySelector('#bridge-config-panel').innerText.includes(${q(CONFIG_ERROR)})`), false);
+  await unchanged(); await configClose(); fixture.state.repairMode = "success";
+  ok("bridge partial commit receipt", "provider already written is explicit; one read-only status refresh, no automatic apply retry or private error echo");
 
   // First-time setup: only an explicit user click may prepare a new session, never remote inference.
   fixture.state.configMode = "success";
-  Object.assign(fixture.state.config, { configured: false, hasKey: false, endpoint: "", model: "", apiKey: "", local: { state: "stopped" } });
+  Object.assign(fixture.state.config, { configured: false, hasKey: false, endpoint: "", model: "", models: [], apiKey: "", local: { state: "stopped" } });
   await configOpen();
   await click("#bc-save");
   for (const field of ["endpoint", "key", "model"]) assert.equal(await cdp.eval(`document.querySelector('#bc-${field}').getAttribute('aria-invalid')`), "true", `first setup requires ${field}`);
@@ -358,7 +516,7 @@ try {
   assert.equal(fixture.state.modelsRequests.length, 0, "typing credentials without model-list consent does not connect remotely");
   await click("#bc-model-consent");
   await until(() => fixture.state.modelsRequests.length === 1, "opt-in automatic model discovery");
-  await until(() => cdp.eval("document.querySelectorAll('#bc-model-list option').length === 2"), "model datalist filled");
+  await until(() => cdp.eval("document.querySelector('#bc-model-status').textContent.includes('2')"), "model suggestions loaded");
   assert.equal(fixture.state.modelsRequests[0].consent, true);
   assert.equal(fixture.state.modelsRequests[0].apiKey, FAKE_NEW_KEY);
   assert.equal(await cdp.eval("document.querySelector('#bc-model').value"), "synthetic-new-model", "list never chooses the first model over typed input");
@@ -377,7 +535,7 @@ try {
   fixture.state.modelsMode = "success";
   await click("#bc-model-retry");
   await until(() => fixture.state.modelsRequests.length === 3, "synthetic model recovery");
-  await until(() => cdp.eval("document.querySelectorAll('#bc-model-list option').length === 2 && !document.querySelector('#bc-model-retry').disabled"), "model recovery completes");
+  await until(() => cdp.eval("document.querySelector('#bc-model-status').textContent.includes('2') && !document.querySelector('#bc-model-retry').disabled"), "model recovery completes");
   await fill("#bc-model", "synthetic-new-model");
   await unchanged();
   ok("bridge model list error and manual fallback", "static error, explicit retry only, model editing does not refetch, no inference or provider changes");
@@ -390,6 +548,49 @@ try {
   assert.equal(await cdp.eval(`document.documentElement.outerHTML.includes(${q(FAKE_NEW_KEY)})`), false, "success does not echo replacement key");
   await unchanged();
   ok("bridge first setup", "required fields and root normalization, new key only same-origin POST, no storage/DOM secret after success");
+
+  await click('#bridge-config-panel [data-bc="edit"]');
+  fixture.state.models = [{ id: "large-synthetic", context_window: 1048576 }, { id: "small-synthetic", context_window: 128000 }, { id: "unknown-synthetic" }];
+  const discoveriesBeforeMulti = fixture.state.modelsRequests.length;
+  await click("#bc-model-consent");
+  await until(() => fixture.state.modelsRequests.length === discoveriesBeforeMulti + 1 && cdp.eval("!document.querySelector('#bc-model-retry').disabled"), "multi-model metadata loaded");
+  for (const [model, window] of [["large-synthetic", "1048576"], ["small-synthetic", "128000"], ["unknown-synthetic", "200000"]]) {
+    await fill("#bc-model", model);
+    assert.equal(await cdp.eval("document.querySelector('#bc-ctx').value"), window);
+    await click("#bc-model-add");
+  }
+  await click('#bc-selected [data-bc="model-default"][data-model="small-synthetic"]');
+  await click('#bc-selected [data-bc="model-edit"][data-model="large-synthetic"]');
+  await fill("#bc-ctx", "512k"); await click("#bc-model-add");
+  await click('#bc-selected [data-bc="model-remove"][data-model="synthetic-new-model"]');
+  await click("#bc-save");
+  await until(() => cdp.eval(visible("#bc-saved")), "multi-model configuration saved");
+  assert.deepEqual(fixture.state.configRequests.at(-1).models, [{ id: "large-synthetic", contextWindow: 524288 }, { id: "small-synthetic", contextWindow: 128000 }, { id: "unknown-synthetic", contextWindow: 200000 }]);
+  assert.equal(fixture.state.configRequests.at(-1).model, "small-synthetic");
+  await unchanged();
+  ok("bridge multiple models and windows", "add/edit/remove/default, exact API windows, 200000 fallback and manual override; no inference");
+
+  const persistedModels = structuredClone(fixture.state.configRequests.at(-1).models);
+  await configClose(); await configOpen(true);
+  await click('#bridge-config-panel [data-bc="edit"]');
+  await fill("#bc-key", FAKE_NEW_KEY);
+  await click("#bc-save");
+  await until(() => cdp.eval(visible("#bc-saved")), "key replacement preserves saved model windows");
+  assert.deepEqual(fixture.state.configRequests.at(-1).models, persistedModels);
+  await click('#bridge-config-panel [data-bc="edit"]');
+  const discoveriesBeforeReselect = fixture.state.modelsRequests.length;
+  await click("#bc-model-consent");
+  await until(async () => fixture.state.modelsRequests.length === discoveriesBeforeReselect + 1 && await cdp.eval("!document.querySelector('#bc-model-retry').disabled"), "reopened discovery metadata loaded");
+  await fill("#bc-model", "small-synthetic");
+  assert.equal(await cdp.eval("document.querySelector('#bc-ctx').value"), "128000");
+  await fill("#bc-model", "");
+  await click('#bc-model-list [data-value="large-synthetic"]');
+  assert.equal(await cdp.eval("document.querySelector('#bc-ctx').value"), "524288", "suggestion selection restores this model's manual window, not the previous model's");
+  await click("#bc-save");
+  await until(() => cdp.eval(visible("#bc-saved")), "reselected configured model saves without changing windows");
+  assert.deepEqual(fixture.state.configRequests.at(-1).models, persistedModels);
+  await unchanged();
+  ok("bridge persisted window and suggestion regression", "reopen, replace key, rediscover and reselect an existing manual model preserve all model windows");
 
   await until(() => cdp.eval("document.querySelector('#bc-use').disabled === false"), "new-session action enabled by integrated entry callback");
   const connectionsBeforeUse = fixture.state.sseConnections;
@@ -405,6 +606,15 @@ try {
   assert.equal(await cdp.eval("__cc.state.sessions.length"), beforeConfig.count, "no persisted chat until user actually sends");
   assert.equal(fixture.state.requests.filter((r) => r.path === "/api/chat").length, 0);
   ok("bridge explicit new session", "only user action leaves current session and stages new provider/model; no chat or global switch");
+  for (const [model, window] of [["large-synthetic", 524288], ["unknown-synthetic", 200000], ["small-synthetic", 128000]]) {
+    await click("#model-chip .chip");
+    await until(() => cdp.eval(`!!document.querySelector('#model-pick .mp-item[data-id="${model}"]')`), "all configured models available in conversation picker");
+    await click(`#model-pick .mp-item[data-id="${model}"]`);
+    await until(() => cdp.eval(`__cc.state.pendingModel?.model === ${q(model)} && __cc.state.ctxTotal === ${window}`), "model switch updates its context window");
+  }
+  assert.equal(fixture.state.providerActive, "synthetic");
+  assert.equal(fixture.state.requests.filter((r) => r.path === "/api/chat").length, 0);
+  ok("bridge conversation model switching", "three models selected back and forth with separate context windows; no chat sent");
 
   // One browser, two viewport sizes; exercise interrupted transitions rather than claiming device FPS.
   await cdp.eval("__cc.openPage('sessions')");
@@ -454,6 +664,30 @@ try {
   await configClose();
   await cdp.eval("Theme.set('light')");
   ok("bridge narrow themes", `390×844; ${themeRows.join(', ')}; labels/font/scrollable save/no horizontal overflow`);
+
+  fixture.state.configMode = "get-provider-conflict";
+  await click(configure); await until(() => cdp.eval(visible("#bc-issue")), "narrow diagnostic card");
+  for (const skin of ["native", "qiusuo", "zhuyue", "goucheng"]) for (const mode of ["light", "dark"]) {
+    const pref = ({ native: "", qiusuo: "qs-", zhuyue: "zy-", goucheng: "gc-" })[skin] + mode;
+    await cdp.eval(`Theme.set(${q(pref)})`); await sleep(40);
+    const metrics = await cdp.eval(`(() => { const e = document.querySelector('#bc-issue'), o = document.querySelector('#bc-overview'), b = document.querySelector('#bc-check-again'), r = e.getBoundingClientRect(); return { left:r.left, right:r.right, width:innerWidth, issueOverflow:e.scrollWidth-e.clientWidth, overviewOverflow:o.scrollWidth-o.clientWidth, touch:b.getBoundingClientRect().height, detail:document.querySelector('#bc-issue-detail').innerText, code:document.querySelector('#bc-issue-code').innerText }; })()`);
+    assert.ok(metrics.left >= -1 && metrics.right <= metrics.width + 1, `${skin}/${mode} issue fits narrow viewport`);
+    assert.ok(metrics.issueOverflow <= 1 && metrics.overviewOverflow <= 1, `${skin}/${mode} issue has no horizontal overflow`);
+    assert.ok(metrics.touch >= 44); assert.ok(metrics.detail); assert.equal(metrics.code, "RUNTIME_CONFLICT · APP_PROVIDER");
+  }
+  await click("#bc-backup-help summary"); assert.equal(await cdp.eval("document.querySelector('#bc-backup-help').open"), true);
+  ok("bridge narrow diagnostic themes", "all eight theme combinations; independent state values, scoped backup help, >=44px read-only retry, no horizontal overflow");
+  await click("#bc-repair-inspect"); await until(() => cdp.eval(visible("#bc-repair-plan")), "narrow confirmed repair plan");
+  for (const skin of ["native", "qiusuo", "zhuyue", "goucheng"]) for (const mode of ["light", "dark"]) {
+    const pref = ({ native: "", qiusuo: "qs-", zhuyue: "zy-", goucheng: "gc-" })[skin] + mode;
+    await cdp.eval(`Theme.set(${q(pref)})`); await sleep(40);
+    const metrics = await cdp.eval(`(() => { const e = document.querySelector('#bc-repair'), r = e.getBoundingClientRect(); return { left:r.left, right:r.right, width:innerWidth, overflow:e.scrollWidth-e.clientWidth, touches:['#bc-repair-inspect','#bc-repair-apply','#bc-repair-cancel'].map(s=>document.querySelector(s).getBoundingClientRect().height) }; })()`);
+    assert.ok(metrics.left >= -1 && metrics.right <= metrics.width + 1 && metrics.overflow <= 1, `${skin}/${mode} repair plan fits narrow viewport`);
+    assert.ok(metrics.touches.every(height => height >= 44), "repair controls retain touch area");
+  }
+  await click("#bc-repair-cancel"); assert.equal(await cdp.eval(visible("#bc-repair-plan")), false);
+  await configClose(); fixture.state.configMode = "success"; await cdp.eval("Theme.set('light')");
+  ok("bridge narrow repair themes", "all eight theme combinations; scoped plan and >=44px inspection/confirm/cancel controls; no horizontal overflow");
 
   await cdp.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   await until(() => cdp.eval("document.documentElement.dataset.motion === 'off'"), "reduced-motion preference applied");

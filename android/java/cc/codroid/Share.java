@@ -38,6 +38,11 @@ import java.util.zip.ZipOutputStream;
  */
 public final class Share extends ContentProvider {
     static final String AUTH = "cc.codroid.share";
+    private static final Object GRANT_LOCK = new Object();
+    private static final long GRANT_TTL_MS = 24L * 3600 * 1000;
+    private static final int GRANT_MAX = 64;
+    private static final java.security.SecureRandom RNG = new java.security.SecureRandom();
+    private static final Pattern TOKEN_RE = Pattern.compile("^[0-9a-f]{32}$");
 
     /** URI 第一段 → 允许的根目录 */
     private static File root(Context c, String name) {
@@ -49,6 +54,100 @@ public final class Share extends ContentProvider {
             case "camera": return Camera.dir(c);          // 拍照：系统相机往这里写（只有这个根可写）
             default: return null;
         }
+    }
+
+    private static File grantStore(Context c) { return new File(new Env(c).files, "cache/share-grants.tsv"); }
+
+    private static final class Grant {
+        final String path, name;
+        final long exp;
+        Grant(String path, String name, long exp) { this.path = path; this.name = name; this.exp = exp; }
+    }
+
+    private static java.util.LinkedHashMap<String, Grant> loadGrants(File store, long now) {
+        java.util.LinkedHashMap<String, Grant> out = new java.util.LinkedHashMap<>();
+        if (!store.isFile()) return out;
+        try {
+            java.util.Base64.Decoder dec = java.util.Base64.getUrlDecoder();
+            String raw = new String(java.nio.file.Files.readAllBytes(store.toPath()), StandardCharsets.UTF_8);
+            for (String line : raw.split("\n")) {
+                if (line.isEmpty()) continue;
+                String[] p = line.split("\t", 4);
+                if (p.length != 4 || !TOKEN_RE.matcher(p[0]).matches()) continue;
+                long exp;
+                try { exp = Long.parseLong(p[1]); } catch (NumberFormatException ignored) { continue; }
+                if (exp < now) continue;
+                String name = new String(dec.decode(p[2]), StandardCharsets.UTF_8);
+                String path = new String(dec.decode(p[3]), StandardCharsets.UTF_8);
+                if (!name.isEmpty() && !path.isEmpty()) out.put(p[0], new Grant(path, name, exp));
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static void saveGrants(File store, java.util.Map<String, Grant> grants) throws IOException {
+        File dir = store.getParentFile();
+        if (dir != null) dir.mkdirs();
+        java.util.Base64.Encoder enc = java.util.Base64.getUrlEncoder().withoutPadding();
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, Grant> e : grants.entrySet()) {
+            Grant g = e.getValue();
+            sb.append(e.getKey()).append('\t').append(g.exp).append('\t')
+              .append(enc.encodeToString(g.name.getBytes(StandardCharsets.UTF_8))).append('\t')
+              .append(enc.encodeToString(g.path.getBytes(StandardCharsets.UTF_8))).append('\n');
+        }
+        File tmp = new File(store.getPath() + "." + Thread.currentThread().getId() + "." + System.nanoTime() + ".tmp");
+        try {
+            java.nio.file.Files.write(tmp.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+            if (!tmp.renameTo(store)) {
+                java.nio.file.Files.move(tmp.toPath(), store.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    /** 登记单个文件的只读分享句柄（零拷贝，支持 >512 MB 大文件），返回 32 位十六进制随机 token */
+    static String putGrant(File store, File canonicalFile, long now) throws IOException {
+        synchronized (GRANT_LOCK) {
+            java.util.LinkedHashMap<String, Grant> g = loadGrants(store, now);
+            // 超过上限时按最早过期驱逐，避免状态文件无限增长
+            while (g.size() >= GRANT_MAX) {
+                String oldest = null;
+                long minExp = Long.MAX_VALUE;
+                for (java.util.Map.Entry<String, Grant> e : g.entrySet()) {
+                    if (e.getValue().exp < minExp) { minExp = e.getValue().exp; oldest = e.getKey(); }
+                }
+                if (oldest == null) break;
+                g.remove(oldest);
+            }
+            byte[] rb = new byte[16];
+            String tok;
+            do {
+                RNG.nextBytes(rb);
+                StringBuilder sb = new StringBuilder(32);
+                for (byte b : rb) sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+                tok = sb.toString();
+            } while (g.containsKey(tok));
+            g.put(tok, new Grant(canonicalFile.getPath(), canonicalFile.getName(), now + GRANT_TTL_MS));
+            saveGrants(store, g);
+            return tok;
+        }
+    }
+
+    /** 按 token + 展示文件名反查句柄对应的真实文件；若过期、名不符、原路径被换成软链或文件消失均拒绝 */
+    static File resolveGrant(File store, String tok, String name, long now) throws FileNotFoundException {
+        if (tok == null || name == null || !TOKEN_RE.matcher(tok).matches()) throw new FileNotFoundException();
+        Grant e;
+        synchronized (GRANT_LOCK) {
+            e = loadGrants(store, now).get(tok);
+        }
+        if (e == null || e.exp < now || !name.equals(e.name)) throw new FileNotFoundException();
+        try {
+            File f = new File(e.path).getCanonicalFile();
+            if (!f.getPath().equals(e.path) || !f.isFile()) throw new FileNotFoundException();
+            return f;
+        } catch (IOException ex) { throw new FileNotFoundException(); }
     }
 
     /** 绝对路径 → content:// 地址；不在允许的目录里就返回 null */
@@ -66,6 +165,10 @@ public final class Share extends ContentProvider {
     private File fileFor(Uri u) throws FileNotFoundException {
         java.util.List<String> seg = u.getPathSegments();
         if (seg.size() < 2) throw new FileNotFoundException();
+        if ("grant".equals(seg.get(0))) {
+            if (seg.size() != 3) throw new FileNotFoundException();
+            return resolveGrant(grantStore(getContext()), seg.get(1), seg.get(2), System.currentTimeMillis());
+        }
         File d = root(getContext(), seg.get(0));
         if (d == null) throw new FileNotFoundException();
         try {
@@ -75,11 +178,12 @@ public final class Share extends ContentProvider {
         } catch (IOException e) { throw new FileNotFoundException(); }
     }
 
-    /** 不往外分享的：本应用的令牌与厂商密钥配置（审查 10-29 第六份 低7），Claude 登录凭据、SSH/GPG 目录、私钥与证书库（v0.5.7 独立审查 L7） */
+    /** 不往外分享的：本应用的令牌与厂商密钥配置（审查 10-29 第六份 低7），Claude 登录凭据、SSH/GPG 目录、私钥与证书库（v0.5.7 独立审查 L7）。
+     *  名称与路径统一转小写后匹配：/sdcard（FUSE）大小写不敏感，.SSH/ID_RSA 等大小写变体同样拦截。 */
     static boolean secret(File f) {
-        String nm = f.getName(), p = f.getPath();
+        String nm = f.getName().toLowerCase(Locale.ROOT), p = f.getPath().toLowerCase(Locale.ROOT);
         return nm.equals(".gateway-token") || nm.matches("ccapp-(providers|config|seed).*\\.json") || nm.equals("ccapp-key") || nm.equals("llama-api-key")
-            || nm.equals(".credentials.json") || nm.matches("id_(rsa|dsa|ecdsa|ed25519)(_sk)?") || nm.matches("(?i).*\\.(pem|key|p12|pfx|jks|keystore)")
+            || nm.equals(".credentials.json") || nm.matches("id_(rsa|dsa|ecdsa|ed25519)(_sk)?") || nm.matches(".*\\.(pem|key|p12|pfx|jks|keystore)")
             || nm.equals(".netrc") || nm.equals(".git-credentials")
             // Claude 的登录与设置（.claude.json 里有 OAuth 刷新令牌，settings.json 常放 ANTHROPIC_AUTH_TOKEN）、npm / pip 的令牌（审查 v0513b 低-19）
             || nm.equals(".claude.json") || nm.matches("\\.claude\\.json\\.backup.*") || p.matches(".*/\\.claude/settings(\\.local)?\\.json")
@@ -91,50 +195,105 @@ public final class Share extends ContentProvider {
             || p.matches(".*/\\.(ssh|gnupg|aws|docker|kube|azure)/.*") || p.matches(".*/\\.config/gcloud/.*");
     }
 
+    /** 路径是否在 root 目录内：同时比规范路径前缀与 (st_dev, st_ino) 目录身份，识别 /data/data/<pkg> ↔ /data/user/0/<pkg> 绑定挂载别名 */
+    static boolean underDir(File cf, File root) {
+        if (root == null) return false;
+        try {
+            String p = cf.getPath(), rp = root.getCanonicalPath();
+            if (p.equals(rp) || p.startsWith(rp + "/")) return true;
+        } catch (IOException ignored) {}
+        try {
+            android.system.StructStat rst = android.system.Os.stat(root.getPath());
+            for (File cur = cf; cur != null; cur = cur.getParentFile()) {
+                try {
+                    android.system.StructStat cst = android.system.Os.stat(cur.getPath());
+                    if (cst.st_dev == rst.st_dev && cst.st_ino == rst.st_ino) return true;
+                } catch (android.system.ErrnoException ignored) {}
+            }
+        } catch (android.system.ErrnoException ignored) {}
+        return false;
+    }
+
     /** 能不能交出本应用（分享、「保存到」）：凭据按真实路径拦（软链指过去的也算）；
-     *  私有目录里只交工作区和导出目录的，别的（配置、登录态、日志、会话记录）和网关 /api/file 一样不往外给（审查 v0513b 低-19） */
+     *  私有目录里只交工作区和导出目录的，别的（配置、登录态、日志、会话记录）和网关 /api/file 一样不往外给（审查 v0513b 低-19）。
+     *  「私有目录」是整个应用数据目录（shared_prefs、databases、files 下 home 以外的都算，含 /data/data/<pkg> 别名），不只 home（审查 v0.5.20 09-015）；
+     *  诊断包和拍照那两个分享根照常能交 */
     static void guard(Context c, File f) throws IOException {
         File cf = f.getCanonicalFile();
         if (secret(cf)) throw new IOException(Tr.t("这是凭据或私钥文件，不分享"));
-        File home = new Env(c).home.getCanonicalFile();
-        if (cf.getPath().startsWith(home.getPath() + "/")) {
-            String rel = cf.getPath().substring(home.getPath().length() + 1);
-            if (!rel.startsWith("workspace/") && !rel.startsWith("exports/")) throw new IOException(Tr.t("应用私有目录里的这个文件不分享"));
+        String p = cf.getPath();
+        String pkg = c.getPackageName();
+        boolean priv = p.equals("/data/data/" + pkg) || p.startsWith("/data/data/" + pkg + "/");
+        if (!priv) {
+            for (File d : new File[]{c.getDataDir(), c.createDeviceProtectedStorageContext().getDataDir()})
+                if (underDir(cf, d)) { priv = true; break; }
+        }
+        if (priv) {
+            Env env = new Env(c);
+            boolean ok = false;
+            for (File d : new File[]{new File(env.home, "workspace"), new File(env.home, "exports"), root(c, "logs"), Camera.dir(c)})
+                if (underDir(cf, d)) { ok = true; break; }
+            if (!ok) throw new IOException(Tr.t("应用私有目录里的这个文件不分享"));
             // 硬链接不改真实路径：工作区里一个硬链接就能指到凭据文件上（10-31 复核）。私有目录里正常的文件只有一个名字
             try { if (android.system.Os.stat(cf.getPath()).st_nlink > 1) throw new IOException(Tr.t("这个文件有多个硬链接，不分享")); }
             catch (android.system.ErrnoException ignored) {}
         }
     }
 
-    /** 不在允许目录里的文件（工作区、/sdcard 上的）：拷一份到 exports/shared 再分享，别的应用拿到的是这一份的只读授权 */
-    static File shareable(Context c, File f) throws Exception {
+    /** 取得分享用的 content:// 地址：在允许根目录里的直接用；工作区、/sdcard 上的走零拷贝单文件只读句柄（不再拷副本，支持 >512 MB 大文件） */
+    static Uri shareUri(Context c, File f) throws Exception {
         if (!f.isFile()) throw new FileNotFoundException(Tr.t("文件不存在：") + f);
         guard(c, f);
-        if (uriFor(c, f) != null) return f;
-        if (f.length() > 512L << 20) throw new IOException(Tr.t("文件超过 512 MB，不分享"));
-        File dir = new File(new Env(c).home, "exports/shared");
-        dir.mkdirs();
-        // 拷出来的副本放一天就清：以前分享过什么就永远留一份
-        File[] old = dir.listFiles();
-        long cut = System.currentTimeMillis() - 24L * 3600 * 1000;
-        if (old != null) for (File o : old) if (o.isFile() && o.lastModified() < cut) o.delete();
-        File dst = new File(dir, f.getName());
-        java.nio.file.Files.copy(f.toPath(), dst.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        return dst;
+        Uri direct = uriFor(c, f);
+        if (direct != null) return direct;
+        // 顺手清理旧版留下的 exports/shared 过期副本（24 小时前），释放升级前的残留占用
+        cleanupLegacyShared(c);
+        File cf = f.getCanonicalFile();
+        String tok = putGrant(grantStore(c), cf, System.currentTimeMillis());
+        return new Uri.Builder().scheme("content").authority(AUTH)
+            .appendPath("grant").appendPath(tok).appendPath(cf.getName()).build();
+    }
+
+    private static void cleanupLegacyShared(Context c) {
+        try {
+            File dir = new File(new Env(c).home, "exports/shared");
+            File[] old = dir.listFiles();
+            if (old == null) return;
+            long cut = System.currentTimeMillis() - GRANT_TTL_MS;
+            for (File o : old) if (o.lastModified() < cut) {
+                File[] in = o.isDirectory() ? o.listFiles() : null;
+                if (in != null) for (File x : in) x.delete();
+                o.delete();
+            }
+        } catch (Exception ignored) {}
     }
 
     /** 按扩展名猜类型；猜不出就当二进制 */
-    static String mimeOf(File f) {
-        String ext = android.webkit.MimeTypeMap.getFileExtensionFromUrl(Uri.encode(f.getName()));
-        String m = ext == null || ext.isEmpty() ? null : android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase());
+    static String mimeOf(File f) { return mimeOfName(f.getName()); }
+    /** 只看最后一个点后面的后缀。以前先 Uri.encode 再交给 getFileExtensionFromUrl：后者整名只认 [a-zA-Z_0-9.\-()%]，
+     *  O'Reilly.pdf、report~draft.pdf、photo!.jpg 这种普通名字就取不到后缀，一律报成二进制（#147-2） */
+    static String mimeOfName(String name) {
+        int dot = name == null ? -1 : name.lastIndexOf('.');
+        String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+        String m = ext.isEmpty() || !ext.matches("[a-z0-9]{1,16}") ? null : android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
         return m == null ? "application/octet-stream" : m;
+    }
+
+    /** 分享面板按类型筛目标应用：text/markdown、text/x-python 这类冷门文本类型，有的应用（实测 QQ 的「发送给好友」）不接，
+     *  只剩收藏 / 发到电脑。文本统一按 text/plain 报（html、csv 各家都认，保留）；接收方按文件名认格式，内容不变 */
+    static String sendMime(String mime) {
+        if (mime == null || mime.isEmpty()) return "application/octet-stream";
+        return mime.startsWith("text/") && !mime.equals("text/html") && !mime.equals("text/csv") ? "text/plain" : mime;
     }
 
     /** 弹系统分享面板 */
     static JSONObject send(Context c, File f, String mime) throws Exception {
-        Uri u = uriFor(c, f);
-        if (u == null || !f.isFile()) return new JSONObject().put("ok", false).put("message", Tr.t("这个文件不能分享：") + f);
-        Intent send = new Intent(Intent.ACTION_SEND).setType(mime)
+        return send(c, f, uriFor(c, f), mime);
+    }
+
+    static JSONObject send(Context c, File f, Uri u, String mime) throws Exception {
+        if (u == null || f == null || !f.isFile()) return new JSONObject().put("ok", false).put("message", Tr.t("这个文件不能分享：") + f);
+        Intent send = new Intent(Intent.ACTION_SEND).setType(sendMime(mime))
             .putExtra(Intent.EXTRA_STREAM, u).putExtra(Intent.EXTRA_SUBJECT, f.getName())
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         send.setClipData(android.content.ClipData.newRawUri(f.getName(), u));
@@ -146,7 +305,7 @@ public final class Share extends ContentProvider {
     // ── 日志包 ──────────────────────────────────────────────────────────
     // 密钥、令牌、邮箱抹掉再打包。JSON 里键名像密钥的（apiKey、"token": …）整对抹掉，带数字、短值也算（审查 10-29 L17、v0.5.3 L23）。提问开头那几十个字网关日志里有，界面上发之前会提醒
     private static final Pattern SECRET = Pattern.compile(
-        "(sk-[A-Za-z0-9_\\-]{4,}|sk-ant-[A-Za-z0-9_\\-]+|gh[pousr]_[A-Za-z0-9]{8,}|Bearer\\s+[A-Za-z0-9._\\-]{8,}|\"[A-Za-z0-9_\\-]*(?i:key|token|secret|passw(?:or)?d|pin|auth(?:orization)?)[A-Za-z0-9_\\-]*\"\\s*:\\s*\"[^\"]+\"|cc_t_\\d+=[^;\\s]+|X-CC-Token:?\\s*\\S+)");
+        "(sk-[A-Za-z0-9_\\-]{4,}|sk-ant-[A-Za-z0-9_\\-]+|gh[pousr]_[A-Za-z0-9]{8,}|\\b(?:AIza[0-9A-Za-z_\\-]{20,}|hf_[0-9A-Za-z]{20,}|xai-[0-9A-Za-z_\\-]{20,}|tp-[0-9A-Za-z_\\-]{20,}|glpat-[0-9A-Za-z_\\-]{16,})|Bearer\\s+[A-Za-z0-9._\\-]{8,}|\"[A-Za-z0-9_\\-]*(?i:key|token|secret|passw(?:or)?d|pin|auth(?:orization)?)[A-Za-z0-9_\\-]*\"\\s*:\\s*\"[^\"]+\"|cc_t_\\d+=[^;\\s]+|X-CC-Token:?\\s*\\S+)");
     // 网址里带的口令参数（预览凭证 ?t=、外壳口令 ?k=、OAuth 回调 code= 之类）：日志里常有完整网址（审查 #49 待确认-7）
     private static final Pattern QSECRET = Pattern.compile("(?i)([?&#;](?:t|k|token|key|api_?key|code|state|access_token|refresh_token|id_token|auth|sig|signature|secret|password|pass|pwd)=)[^&#\\s'\"<>]+");
     // 网址里的账号口令：http://user:pass@host（自定义接口地址可能这么写）
@@ -155,6 +314,9 @@ public final class Share extends ContentProvider {
     // 网关日志里记着每条提问 / 插话的开头几十个字：那是用户的对话内容，诊断用不着，抹掉
     private static final Pattern ASK = Pattern.compile("(▶ (?:提问|命令) ).*?(  \\((?:续 [0-9a-f]{8}|新会话)\\))", Pattern.DOTALL);
     private static final Pattern INJ = Pattern.compile("(↪ 插话 ).*");
+    // 本地命令的参数、工具确认带的命令 / 路径 / 网址：新版网关不再记，旧日志里还有（审查 v0.5.20 08-001）
+    private static final Pattern LOCAL_CMD = Pattern.compile("(⌘ 本地命令 /[A-Za-z]+)[^\\n]*");
+    private static final Pattern TOOL_ARG = Pattern.compile("((?:✗ 无人值守，自动拒绝|✓ 全部放行，自动允许|⏸ 等确认|✓ 敏感操作本轮已允许过，放行) [^\\s（]+(?:（子代理）)?)[^\\n]*");
     // 私钥块、.env 式的「名字里带 KEY/TOKEN/SECRET/PASSWORD 的变量=值」（审查 10-30 第九份 安卓低11）
     private static final Pattern PEM = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(-----END [A-Z0-9 ]*PRIVATE KEY-----|\\z)", Pattern.DOTALL);
     private static final Pattern ENVKV = Pattern.compile("(?m)\\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIALS?)[A-Z0-9_]*\\s*[=:]\\s*)[\"']?[^\\s\"']{4,}[\"']?");
@@ -162,6 +324,7 @@ public final class Share extends ContentProvider {
         s = PEM.matcher(s).replaceAll("«私钥已抹去»");
         s = ENVKV.matcher(s).replaceAll("$1«已抹去»");
         s = INJ.matcher(ASK.matcher(s).replaceAll("$1«内容已抹去»$2")).replaceAll("$1«内容已抹去»");
+        s = TOOL_ARG.matcher(LOCAL_CMD.matcher(s).replaceAll("$1")).replaceAll("$1");
         s = QSECRET.matcher(s).replaceAll("$1«已抹去»");
         s = USERINFO.matcher(s).replaceAll("$1«已抹去»@");
         return EMAIL.matcher(SECRET.matcher(s).replaceAll("«已抹去»")).replaceAll("«邮箱»");
@@ -169,16 +332,12 @@ public final class Share extends ContentProvider {
 
     /** 包里有什么、去掉了什么 —— 「我卡住了」打包前给用户看的就是这份（README.txt 也放一份进包里） */
     static String contents() { return
-        Tr.t("包里有：\n") +
-        Tr.t("· 版本与设备：cccodroid / Android 版本、机型、芯片、剩余空间\n") +
-        Tr.t("· 开发工具包：装的是哪一版（校验哈希）、更新与自检状态\n") +
-        Tr.t("· 最近的日志：本应用的系统日志、网关日志的最后一段\n") +
-        Tr.t("· 修复账本：安装、校验、修复做过哪些、成没成\n") +
-        Tr.t("· 网络：开没开 VPN，应用连不连得上几个下载源（只记结果）\n") +
-        Tr.t("\n已经去掉：\n") +
-        Tr.t("· 密钥、令牌、登录凭据、邮箱\n") +
-        Tr.t("· 你发给 Claude 的消息内容（日志里只留「提问了一次」）\n") +
-        Tr.t("· 会话记录本身不在包里\n"); }
+        Tr.t("包含：\n") +
+        Tr.t("· 版本与机型、工具包与自检状态\n") +
+        Tr.t("· 近期脱敏日志、修复账本、网络连通结果\n") +
+        Tr.t("\n不含：\n") +
+        Tr.t("· 密钥、令牌、凭据、邮箱\n") +
+        Tr.t("· 消息正文与会话记录\n"); }
 
     /** 打包：诊断信息 + 本应用 logcat + 网关日志尾部 + 修复账本 → files/cache/share/cccodroid-logs-*.zip */
     static File bundleLogs(Context c) throws Exception {
@@ -186,12 +345,13 @@ public final class Share extends ContentProvider {
         File dir = new File(env.files, "cache/share");
         dir.mkdirs();
         File[] old = dir.listFiles();
-        if (old != null) for (File o : old) if (o.getName().startsWith("cccodroid-logs-")) o.delete();
+        long cutoff = System.currentTimeMillis() - 10 * 60_000L;
+        if (old != null) for (File o : old) if (o.getName().startsWith("cccodroid-logs-") && o.lastModified() < cutoff) o.delete();
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(new Date());
         File out = new File(dir, "cccodroid-logs-" + stamp + ".zip");
         JSONObject parts = new JSONObject();
         try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(out))) {
-            parts.put("README.txt", put(z, "README.txt", Tr.t("cccodroid 诊断包（「我卡住了」）\n\n") + contents()));
+            parts.put("README.txt", put(z, "README.txt", Tr.t("cccodroid 诊断包\n\n") + contents()));
             parts.put("diagnostics.txt", put(z, "diagnostics.txt", diagnostics(c, env)));
             parts.put("logcat.txt", put(z, "logcat.txt", scrub(logcat())));
             if (env.log.isFile()) parts.put("gateway.log", put(z, "gateway.log", scrub(tail(env.log, 1024 * 1024))));
@@ -274,9 +434,9 @@ public final class Share extends ContentProvider {
             ts[i] = new Thread(() -> res[k] = probeHost(env, curl, PROBE_HOSTS[k]), "probe");
             ts[i].start();
         }
-        long end = System.currentTimeMillis() + 15000;
+        long end = System.nanoTime() + 15_000_000_000L;
         for (int i = 0; i < ts.length; i++) {
-            try { ts[i].join(Math.max(1, end - System.currentTimeMillis())); } catch (InterruptedException ignored) {}
+            try { ts[i].join(Math.max(1, (end - System.nanoTime()) / 1_000_000L)); } catch (InterruptedException ignored) {}
             sb.append("  ").append(PROBE_HOSTS[i]).append("  ").append(res[i] != null ? res[i] : "（没来得及测完）").append('\n');
         }
     }
@@ -296,14 +456,29 @@ public final class Share extends ContentProvider {
         if (!curl.isFile()) return r.append("  （没有 curl）").toString();
         Process p = null;
         try {
-            ProcessBuilder pb = new ProcessBuilder(env.cmd(curl.getPath(), "-sS", "-o", "/dev/null", "-w", "HTTP %{http_code} %{remote_ip} %{time_total}s",
-                "--connect-timeout", "5", "--max-time", "10", "https://" + host + "/"));
-            env.apply(pb.environment());
+            ProcessBuilder pb = env.proc(curl.getPath(), "-sS", "-o", "/dev/null", "-w", "HTTP %{http_code} %{remote_ip} %{time_total}s",
+                "--connect-timeout", "5", "--max-time", "10", "https://" + host + "/");
+            pb.environment().remove("CCAPP_TOKEN_FILE");
             pb.directory(env.home);
             pb.redirectErrorStream(true);
             p = pb.start();
-            String out = readAll(p.getInputStream()).trim().replace('\n', ' ');
-            if (!p.waitFor(12, java.util.concurrent.TimeUnit.SECONDS)) { p.destroyForcibly(); p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS); return r.append("  curl 卡住").toString(); }
+            final Process fp = p;
+            final String[] outBuf = { "" };
+            Thread rd = new Thread(() -> {
+                try (InputStream in = fp.getInputStream()) { outBuf[0] = readAll(in).trim().replace('\n', ' '); }
+                catch (Exception ignored) {}
+            }, "probe-read");
+            rd.setDaemon(true);
+            rd.start();
+            if (!p.waitFor(12, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                try { p.getInputStream().close(); } catch (IOException ignored) {}
+                p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
+                rd.join(500);
+                return r.append("  curl 卡住").toString();
+            }
+            rd.join(1000);
+            String out = outBuf[0];
             r.append("  curl rc=").append(p.exitValue()).append(' ').append(out.length() > 200 ? out.substring(0, 200) : out);
         } catch (Exception e) {
             r.append("  curl 起不来：").append(e.getMessage());
@@ -314,12 +489,29 @@ public final class Share extends ContentProvider {
 
     /** 本进程能读到的只有自己的日志（安卓 4.1 起），正好 */
     private static String logcat() {
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("logcat", "-d", "-v", "time", "-t", "8000").redirectErrorStream(true).start();
-            String s = readAll(p.getInputStream());
-            p.waitFor();
-            return s;
-        } catch (Exception e) { return "（读不到 logcat：" + e + "）"; }
+            p = new ProcessBuilder("logcat", "-d", "-v", "time", "-t", "8000").redirectErrorStream(true).start();
+            final Process fp = p;
+            final String[] out = { "" };
+            Thread rd = new Thread(() -> {
+                try (InputStream in = fp.getInputStream()) { out[0] = readAll(in); }
+                catch (Exception ignored) {}
+            }, "logcat-read");
+            rd.setDaemon(true);
+            rd.start();
+            if (!p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                try { p.getInputStream().close(); } catch (IOException ignored) {}
+                rd.join(500);
+                return out[0].isEmpty() ? "（读 logcat 超时）" : out[0];
+            }
+            rd.join(1000);
+            return out[0];
+        } catch (Exception e) {
+            if (p != null) p.destroyForcibly();
+            return "（读不到 logcat：" + e + "）";
+        }
     }
 
     private static String tail(File f, int max) throws IOException {
@@ -342,7 +534,12 @@ public final class Share extends ContentProvider {
     @Override public boolean onCreate() { return true; }
 
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if ("r".equals(mode)) return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY);
+        if ("r".equals(mode)) {
+            // 交出去之前照「分享」的规矩再查一遍（凭据、私有目录、硬链接），不只看在不在分享根下面（11-03 审查 L-12）
+            File f = fileFor(uri);
+            try { guard(getContext(), f); } catch (IOException e) { throw new FileNotFoundException(e.getMessage()); }
+            return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+        }
         // 只有拍照目录可写：相机按 EXTRA_OUTPUT 写进我们事先建好的空文件
         if (uri.getPathSegments().size() == 2 && "camera".equals(uri.getPathSegments().get(0)))
             return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.parseMode(mode));
@@ -351,7 +548,7 @@ public final class Share extends ContentProvider {
 
     @Override public Cursor query(Uri uri, String[] proj, String sel, String[] args, String sort) {
         File f;
-        try { f = fileFor(uri); } catch (FileNotFoundException e) { return null; }
+        try { f = fileFor(uri); guard(getContext(), f); } catch (IOException e) { return null; }
         String[] cols = proj != null ? proj : new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
         MatrixCursor c = new MatrixCursor(cols, 1);
         Object[] row = new Object[cols.length];
@@ -364,8 +561,8 @@ public final class Share extends ContentProvider {
     }
 
     @Override public String getType(Uri uri) {
-        String p = uri.getPath();
-        return p != null && p.endsWith(".zip") ? "application/zip" : p != null && p.endsWith(".jpg") ? "image/jpeg" : "application/octet-stream";
+        // 和发出去时 Intent 里写的类型同一套（月报 PNG、PDF 以前在这里都报成二进制，按类型打开的接收方会被系统拒掉，#147-3）
+        return mimeOfName(uri.getLastPathSegment());
     }
     @Override public Uri insert(Uri uri, ContentValues v) { throw new UnsupportedOperationException(); }
     @Override public int delete(Uri uri, String s, String[] a) { throw new UnsupportedOperationException(); }

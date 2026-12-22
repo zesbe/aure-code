@@ -94,13 +94,14 @@ final class Installer {
             part.delete(); seg.delete();
             write(tag, id + "\n");
         }
-        // 候选来源：主地址、备用地址，最后是 GitHub 地址经 gh-proxy.com 加速（第三方，内容照样按 sha256 把关）。
+        // 候选来源：主地址、备用地址；若用户在设置里开启了 gh-proxy.com 第三方加速，才在最后垫底（内容照样按 sha256 把关）。
         // 主地址和备用地址不再按写死的顺序排：先各要一小段测速，谁快谁当主，其余按快慢备用（群友 10-31：不开代理时 GitHub 卡住，镜像却通）。
-        // gh-proxy 不参与测速、始终垫底：第三方，前面的都不行才去碰它
+        // gh-proxy 默认关闭，开启时也不参与测速、始终垫底：第三方，前面的都不行才去碰它
         java.util.List<String> cands = new java.util.ArrayList<>();
         cands.add(url);
-        String proxy = ghProxy(url);
-        for (String a : alts) if (a != null && !cands.contains(a)) { cands.add(a); if (proxy == null) proxy = ghProxy(a); }
+        boolean useProxy = ghProxyEnabled();
+        String proxy = useProxy ? ghProxy(url) : null;
+        for (String a : alts) if (a != null && !cands.contains(a)) { cands.add(a); if (proxy == null && useProxy) proxy = ghProxy(a); }
         if (cands.size() > 1 && (hostRank != null || size >= PROBE * 4)) {
             if (hostRank == null) ui.step("  " + Tr.t("测速中…"));
             cands = rank(cands, size);
@@ -115,10 +116,15 @@ final class Installer {
         java.util.ArrayDeque<String> left = new java.util.ArrayDeque<>(cands.subList(1, cands.size()));
         java.util.Set<String> tried = new java.util.HashSet<>();
         tried.add(url);
+        boolean noRange = false;   // 来源不认 Range 后退回单线：本次下载只回退一次，避免删段→重建→再删的死循环
         for (int attempt = 1; ; ) {
             for (; size <= 0 || part.length() < size || seg.isFile(); attempt++) {
-                try { if (size >= 2 * MIN_SEG && (seg.isFile() || rangeOk(url))) fetchSegmented(url, part, seg, size); else { fetchRange(url, part, size); if (size <= 0) break; } }
+                try { if (size >= 2 * MIN_SEG && !noRange && (seg.isFile() || rangeOk(url))) fetchSegmented(url, part, seg, size); else { fetchRange(url, part, size); if (size <= 0) break; } }
                 catch (IOException e) {
+                    // 残留 .part.seg 但来源不认 Range（回 200）：fetchSegmented 每段都要求 206，会永远失败。
+                    // 删掉分段状态，退回单线 fetchRange，别让更新永久卡住（审查 11-05）
+                    String em = String.valueOf(e.getMessage());
+                    if (!noRange && seg.isFile() && em.startsWith("HTTP ") && !em.startsWith("HTTP 206")) { noRange = true; seg.delete(); part.delete(); continue; }
                     String next = left.peek();
                     if (next != null && attempt < 12) {      // 出一次错就换下一个，换下来的排到队尾，轮着来
                         ui.step("  " + Tr.f("{0} 下载不顺（{1}），改从 {2} 续传…", host(url), e.getMessage(), host(next)));
@@ -192,13 +198,13 @@ final class Installer {
             t.setDaemon(true);
             t.start();
         }
-        long t0 = System.currentTimeMillis(), firstOk = 0;
+        long t0 = monoMs(), firstOk = -1;
         synchronized (lk) {
             for (;;) {
                 boolean all = true;
-                for (int i = 0; i < n; i++) { all &= fin[i]; if (fin[i] && ms[i] > 0 && firstOk == 0) firstOk = System.currentTimeMillis(); }
-                long now = System.currentTimeMillis();
-                if (all || now - t0 >= 15000 || firstOk > 0 && now - firstOk >= 3000) break;
+                long now = monoMs();
+                for (int i = 0; i < n; i++) { all &= fin[i]; if (fin[i] && ms[i] > 0 && firstOk < 0) firstOk = now; }
+                if (all || now - t0 >= 15000 || firstOk >= 0 && now - firstOk >= 3000) break;
                 try { lk.wait(250); } catch (InterruptedException e) { break; }
             }
             java.util.List<Integer> ok = new java.util.ArrayList<>(), pending = new java.util.ArrayList<>(), down = new java.util.ArrayList<>();
@@ -226,9 +232,15 @@ final class Installer {
 
     static final long NO_RANGE = 1_000_000;
 
+    /** 单调时钟（毫秒）：真机走 SystemClock.elapsedRealtime()，主机 JVM 单测桩退回 System.nanoTime() */
+    static long monoMs() {
+        try { return android.os.SystemClock.elapsedRealtime(); }
+        catch (RuntimeException stub) { return System.nanoTime() / 1_000_000L; }
+    }
+
     /** 要头 PROBE 字节，返回收完的毫秒数（至少 1，不认 Range 的另加 NO_RANGE）；连不上/出错 -1；总大小与清单不符 -2 */
     static long probe(String url, long size) {
-        long t0 = System.currentTimeMillis();
+        long t0 = monoMs();
         HttpURLConnection c = null;
         try {
             c = open(url);
@@ -251,14 +263,17 @@ final class Installer {
             }
             if (got < want) return -1;
             // 不认 Range 的（回 200）排在认的后面：大文件分段下、续传都用不了它，轮到它就得从头来
-            return Math.max(1, System.currentTimeMillis() - t0) + (code == 200 ? NO_RANGE : 0);
+            return Math.max(1, monoMs() - t0) + (code == 200 ? NO_RANGE : 0);
         } catch (IOException | RuntimeException e) {
             return -1;
         } finally { if (c != null) c.disconnect(); }
     }
 
-    static byte[] httpGetSmall(String url) throws IOException {
+    static byte[] httpGetSmall(String url) throws IOException { return httpGetSmall(url, 0); }
+    /** timeoutMs > 0：连接和读都按它掐（总预算剩多少给多少），0 = 默认的 20 / 60 秒 */
+    static byte[] httpGetSmall(String url, int timeoutMs) throws IOException {
         HttpURLConnection c = open(url);
+        if (timeoutMs > 0) { c.setConnectTimeout(timeoutMs); c.setReadTimeout(timeoutMs); }
         try {
             if (code(c, url) != 200) throw new IOException("HTTP " + c.getResponseCode() + " " + url);
             // 只用来拿发布清单、锁文件、校验和这类小东西：读超过 32 MB 就是地址指错了或者对面出了问题，不往内存里塞（审查 v0.5.7 L10）
@@ -275,6 +290,14 @@ final class Installer {
     // 几个来源是逐字节同一份文件，最后照样核 sha256。和 gw/pget.mjs 是同一套做法
     static final int SEGS = 4;
     static final long MIN_SEG = 8L << 20;
+
+    static boolean ghProxyEnabled(File files) {
+        return files != null && new File(files, ".gh-proxy").isFile();
+    }
+
+    boolean ghProxyEnabled() {
+        return env != null && ghProxyEnabled(env.files);
+    }
 
     static String ghProxy(String url) {
         return url != null && url.startsWith("https://github.com/") ? "https://gh-proxy.com/" + url.substring("https://".length()) : null;
@@ -312,28 +335,56 @@ final class Installer {
         try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(part, "rw")) { raf.setLength(size); }
         final long[][] S = segs;
         final IOException[] err = new IOException[1];
-        Thread[] ts = new Thread[S.length];
+        final java.util.concurrent.atomic.AtomicBoolean aborted = new java.util.concurrent.atomic.AtomicBoolean();
+        final HttpURLConnection[] conns = new HttpURLConnection[S.length];
+        final Thread[] ts = new Thread[S.length];
+        Runnable cancelAll = () -> {
+            aborted.set(true);
+            for (int j = 0; j < conns.length; j++) {
+                HttpURLConnection cj;
+                synchronized (conns) { cj = conns[j]; }
+                if (cj != null) try { cj.disconnect(); } catch (Exception ignored) {}
+            }
+            for (Thread tj : ts) if (tj != null) tj.interrupt();
+        };
         for (int i = 0; i < S.length; i++) {
+            final int idx = i;
             final long[] sg = S[i];
             ts[i] = new Thread(() -> {
-                for (int a = 0; sg[2] < sg[1] - sg[0] + 1; a++) {
-                    try { fetchPiece(url, part, sg); }
+                for (int a = 0; !aborted.get() && !Thread.currentThread().isInterrupted(); a++) {
+                    long done, total;
+                    synchronized (S) { done = sg[2]; total = sg[1] - sg[0] + 1; }
+                    if (done >= total) break;
+                    try { fetchPiece(url, part, sg, S, conns, idx, aborted); }
                     catch (IOException e) {
-                        if (a >= 2) { synchronized (err) { if (err[0] == null) err[0] = e; } return; }
+                        if (aborted.get() || Thread.currentThread().isInterrupted()) return;
+                        if (a >= 2) {
+                            synchronized (err) { if (err[0] == null) err[0] = e; }
+                            cancelAll.run();
+                            return;
+                        }
                         try { Thread.sleep(2000L * (a + 1)); } catch (InterruptedException ie) { return; }
                     }
                 }
             }, "seg-" + i);
             ts[i].start();
         }
-        for (boolean alive = true; alive; ) {
-            alive = false;
-            for (Thread t : ts) { try { t.join(1000); } catch (InterruptedException e) { throw new IOException(e); } alive |= t.isAlive(); }
-            saveSegs(segF, S);
-            long left = 0; for (long[] sg : S) left += sg[1] - sg[0] + 1 - sg[2];
-            ui.bytes(size - left, size);
+        try {
+            for (boolean alive = true; alive; ) {
+                alive = false;
+                for (Thread t : ts) { t.join(300); alive |= t.isAlive(); }
+                saveSegs(segF, S);
+                long left = 0;
+                synchronized (S) { for (long[] sg : S) left += sg[1] - sg[0] + 1 - sg[2]; }
+                ui.bytes(size - left, size);
+            }
+        } catch (InterruptedException e) {
+            cancelAll.run();
+            for (Thread t : ts) { try { t.join(500); } catch (InterruptedException ignored) {} }
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
         }
-        if (err[0] != null) throw err[0];
+        synchronized (err) { if (err[0] != null) throw err[0]; }
         segF.delete();
     }
 
@@ -344,9 +395,14 @@ final class Installer {
     }
 
     /** 下一段：从 sg 已下的位置接着要到段尾，按偏移写进 part */
-    private static void fetchPiece(String url, File part, long[] sg) throws IOException {
+    private static void fetchPiece(String url, File part, long[] sg, Object lock, HttpURLConnection[] conns, int idx, java.util.concurrent.atomic.AtomicBoolean aborted) throws IOException {
+        long start, end, done;
+        synchronized (lock) { start = sg[0]; end = sg[1]; done = sg[2]; }
+        long total = end - start + 1;
         HttpURLConnection c = open(url);
-        c.setRequestProperty("Range", "bytes=" + (sg[0] + sg[2]) + "-" + sg[1]);
+        synchronized (conns) { conns[idx] = c; }
+        if (aborted.get()) { c.disconnect(); throw new IOException("aborted"); }
+        c.setRequestProperty("Range", "bytes=" + (start + done) + "-" + end);
         try {
             if (code(c, url) != 206) throw new IOException("HTTP " + c.getResponseCode());
             try (InputStream in = new BufferedInputStream(c.getInputStream(), 1 << 16);
@@ -354,17 +410,22 @@ final class Installer {
                 byte[] buf = new byte[1 << 16];
                 Slow slow = new Slow();
                 for (int r; (r = in.read(buf)) > 0; ) {
+                    if (aborted.get() || Thread.currentThread().isInterrupted()) throw new IOException("interrupted");
                     slow.add(r);
-                    long room = sg[1] - sg[0] + 1 - sg[2];
+                    long room = total - done;
                     int n = (int) Math.min(r, room);
-                    raf.seek(sg[0] + sg[2]);
+                    raf.seek(start + done);
                     raf.write(buf, 0, n);
-                    sg[2] += n;
-                    if (sg[2] >= sg[1] - sg[0] + 1) break;
+                    done += n;
+                    synchronized (lock) { sg[2] = done; }
+                    if (done >= total) break;
                 }
             }
-            if (sg[2] < sg[1] - sg[0] + 1) throw new IOException(Tr.t("连接提前结束"));
-        } finally { c.disconnect(); }
+            if (done < total) throw new IOException(Tr.t("连接提前结束"));
+        } finally {
+            synchronized (conns) { if (conns[idx] == c) conns[idx] = null; }
+            c.disconnect();
+        }
     }
 
     /** 从 part 现有长度续传到结束；服务器不认 Range（回 200）就从头写 */
@@ -380,14 +441,14 @@ final class Installer {
             try (InputStream in = new BufferedInputStream(c.getInputStream(), 1 << 16);
                  OutputStream out = new FileOutputStream(part, append)) {
                 byte[] buf = new byte[1 << 16];
-                long tick = 0;
+                long tick = monoMs() - 1000;
                 Slow slow = new Slow();
                 for (int r; (r = in.read(buf)) > 0; ) {
                     out.write(buf, 0, r);
                     have += r;
                     slow.add(r);
                     // 每秒报一次进度：以前每 2 MB 报一次，慢的时候界面一直停在 0%，看着像死了
-                    long now = System.currentTimeMillis();
+                    long now = monoMs();
                     if (now - tick >= 1000) { tick = now; ui.bytes(have, size); }
                 }
             }
@@ -406,10 +467,12 @@ final class Installer {
 
     static final class Slow {
         static final long WINDOW = 30_000, MIN = 600L << 10;
-        long t0 = System.currentTimeMillis(), n;
-        void add(int r) throws IOException {
+        long t0, n;
+        Slow() { this(monoMs()); }
+        Slow(long startMs) { this.t0 = startMs; }
+        void add(int r) throws IOException { add(r, monoMs()); }
+        void add(int r, long now) throws IOException {
             n += r;
-            long now = System.currentTimeMillis();
             if (now - t0 < WINDOW) return;
             if (n < MIN) throw new SlowException(Tr.f("太慢（30 秒只下了 {0} KB）", n >> 10));
             t0 = now; n = 0;
@@ -468,16 +531,17 @@ final class Installer {
     void installDevkit(String source, String base, String sha, String tarSha) throws IOException {
         // 本地文件没给 sha：自己算一个。已装记录里有了内容身份，更新检查才不会把它误认成别的版本
         if (sha == null && !source.startsWith("http")) { ui.step(Tr.t("计算工具包校验和…")); sha = sha256(new File(source)); }
-        InputStream raw; long total;
         if (source.startsWith("http")) {
-            HttpURLConnection c = (HttpURLConnection) new URL(source).openConnection();
-            c.setInstanceFollowRedirects(true);
-            raw = c.getInputStream(); total = c.getContentLengthLong();
+            HttpURLConnection c = open(source);
+            try {
+                int rc = code(c, source);
+                if (rc != 200) throw new IOException("HTTP " + rc);
+                installDevkit(c.getInputStream(), c.getContentLengthLong(), source.endsWith(".gz"), base, sha, tarSha);
+            } finally { c.disconnect(); }
         } else {
             File f = new File(source);
-            raw = new FileInputStream(f); total = f.length();
+            installDevkit(new FileInputStream(f), f.length(), source.endsWith(".gz"), base, sha, tarSha);
         }
-        installDevkit(raw, total, source.endsWith(".gz"), base, sha, tarSha);
     }
 
     /** 本地文件（系统文件选择器给的 content://）的来源：要读两遍（先认身份、再解包），所以给个能重开的入口 */
@@ -507,7 +571,7 @@ final class Installer {
     void installDevkit(InputStream raw, long total, boolean gzip, String base, String sha, String tarSha) throws IOException {
         ui.step(Tr.t("解包开发工具包…"));
         File tmp = usrNew();
-        deleteTree(tmp);
+        clearDirSlot(tmp);
         tmp.mkdirs();
         String got = extractInto(tmp, raw, total, gzip, tarSha);
         JSONObject p = new JSONObject();
@@ -519,19 +583,27 @@ final class Installer {
     }
 
     /** 解一个 tar(.gz) 到 dir（叠加，不先清空），边解边算 tar 的 sha256；tarSha 非空时对不上就整个删掉 dir、抛错。返回实得的 sha256 */
-    private String extractInto(File dir, InputStream raw, long total, boolean gzip, String tarSha) throws IOException {
+    String extractInto(File dir, InputStream raw, long total, boolean gzip, String tarSha) throws IOException {
         Counting in = new Counting(new BufferedInputStream(raw, 1 << 20), total);
         MessageDigest md;
-        try { md = MessageDigest.getInstance("SHA-256"); } catch (java.security.NoSuchAlgorithmException e) { throw new IOException(e); }
-        java.security.DigestInputStream s = new java.security.DigestInputStream(gzip ? new GZIPInputStream(in, 1 << 16) : in, md);
+        try { md = MessageDigest.getInstance("SHA-256"); } catch (java.security.NoSuchAlgorithmException e) {
+            try { in.close(); } catch (IOException ignored) {}
+            throw new IOException(e);
+        }
+        java.security.DigestInputStream s = null;
         try {
+            // GZIPInputStream 放进 try 内：坏包在读 gzip 头时就会抛错，必须在 catch 清掉 dir 并在 finally 关掉底层流
+            s = new java.security.DigestInputStream(gzip ? new GZIPInputStream(in, 1 << 16) : in, md);
             untar(s, dir, "usr/");
             byte[] sink = new byte[1 << 16];
             while (s.read(sink) > 0) { }            // tar 末尾的填充块也算进校验和
         } catch (IOException | RuntimeException e) {     // 畸形包抛的运行时异常也要清掉半成品（审查 v0.5.7 L9）
             deleteTree(dir);
             throw new IOException(Tr.t("解包失败，旧工具包未改动：") + e.getMessage(), e);
-        } finally { s.close(); }
+        } finally {
+            if (s != null) s.close();
+            else in.close();
+        }
         String got = hex(md.digest());
         if (tarSha != null && !tarSha.isEmpty() && !tarSha.equals(got)) {
             deleteTree(dir);
@@ -603,7 +675,7 @@ final class Installer {
             gzs.add(download(mirrorFirst ? mirror : gh, mirrorFirst ? gh : mirror, new File(env.files, file), gz.optLong("bytes"), gz.optString("sha256")));
         }
         File tmp = usrNew();
-        deleteTree(tmp);
+        clearDirSlot(tmp);
         tmp.mkdirs();
         org.json.JSONArray ids = new org.json.JSONArray();
         for (int i = 0; i < order.size(); i++) {
@@ -624,20 +696,40 @@ final class Installer {
     }
 
     static String moduleName(JSONObject m) {
+        String id = m.optString("id");
         JSONObject n = m.optJSONObject("name");
-        if (n == null) return m.optString("id");
-        String s = n.optString(Tr.lang().startsWith("zh") ? "zh" : "en", "");
-        return s.isEmpty() ? n.optString("zh", m.optString("id")) : s;
+        boolean zh = Tr.lang().startsWith("zh");
+        String s = null;
+        if (n != null) {
+            s = n.optString(zh ? "zh" : "en", "");
+            if (s.isEmpty()) s = n.optString("zh", "");
+        }
+        return formatModuleName(id, m.optString("kind"), s, zh);
+    }
+
+    /** 多个共享运行库（lib-clang / lib-guile / lib-libllvm / lib-openjdk-21）默认同名，按 id 后缀区分 */
+    static String formatModuleName(String id, String kind, String base, boolean zh) {
+        String s = (base == null || base.isEmpty()) ? id : base;
+        if ("shared".equals(kind) && id != null && id.startsWith("lib-") && id.length() > 4) {
+            String tag = id.substring(4);
+            if (s != null && !s.contains(tag)) s = zh ? s + "（" + tag + "）" : s + " (" + tag + ")";
+        }
+        return s;
     }
 
     /** 两次换名把新版换上；第二次失败就把旧版换回来 */
     private void swapIn(File tmp) throws IOException {
         File old = usrOld();
-        deleteTree(old);
-        if (env.usr.exists() && !env.usr.renameTo(old)) throw new IOException(Tr.t("换名失败: ") + env.usr);
-        if (!tmp.renameTo(env.usr)) {
-            if (old.exists()) old.renameTo(env.usr);
-            throw new IOException(Tr.t("换名失败: ") + tmp);
+        clearDirSlot(old);
+        if (existsEntry(env.usr)) {
+            try { renameOrThrow(env.usr, old, env.usr.getPath()); }
+            catch (IOException e) { deleteTree(tmp); throw e; }
+        }
+        try {
+            renameOrThrow(tmp, env.usr, tmp.getPath());
+        } catch (IOException e) {
+            if (existsEntry(old)) { try { Os.rename(old.getPath(), env.usr.getPath()); } catch (Exception ignored) {} }
+            throw e;
         }
     }
 
@@ -691,7 +783,7 @@ final class Installer {
         JSONObject p;
         try { p = new JSONObject(new String(java.nio.file.Files.readAllBytes(pend.toPath()), StandardCharsets.UTF_8)); }
         catch (Exception e) { p = new JSONObject(); }
-        if (old.isDirectory()) carryOverOnce(old);
+        if (old.isDirectory()) carryOverOnce(old, sameDevkit(old, p), p.optString("sha256", ""));
         new File(env.usr, "tmp").mkdirs();
         env.home.mkdirs();
 
@@ -721,13 +813,29 @@ final class Installer {
     boolean carrySkipped;
 
     /**
+     * 新旧是不是同一版工具包（修复、核对页「修补」都是同版本重装）：看旧目录 .devkit-ok 与这次 .devkit-pending 的 sha256。
+     * 同一版时组件照样能用，要跟着搬过去；以前一律当工具包的东西删掉，组件记录却还认这一版是「已装好」，
+     * 核对页就报组件缺几千个文件，再点修补又重装工具包、又删一遍（0.6.11 真机）
+     */
+    static boolean sameDevkit(File old, JSONObject pending) {
+        String neu = pending.optString("sha256", "");
+        if (neu.isEmpty()) return false;
+        try {
+            JSONObject ok = new JSONObject(new String(java.nio.file.Files.readAllBytes(new File(old, ".devkit-ok").toPath()), StandardCharsets.UTF_8));
+            return neu.equals(ok.optString("sha256", ""));
+        // 旧标识读不出（损坏 / 缺失）：按同版本处理，宁可多搬。按「不搬」走会把组件文件跟旧 usr 一起删掉，
+        // 而新 .devkit-ok 的 sha 又和组件记录里的 base 相同，界面还报「已安装」—— 静默损坏（群友核对报告 05）
+        } catch (Exception e) { return true; }
+    }
+
+    /**
      * carryOver 只试一次（群友报修，0.4.17 魅族 18 / Flyme）：有的机器上 f2fs 的 rename 会卡在内核里不返回（D 状态，
      * 同一时间别的应用的 rename 也卡），进程杀不掉、成了僵尸，App 再也打不开；而 .devkit-pending 还在，下次启动 recover()
      * 又从 carryOver 开始，又卡 —— 自己把自己锁死。rename 没法设超时，所以改成：进去之前落个标记，上一次带着标记死了，
      * 这次就不搬了 —— 旧目录整个换名留给用户（一次顶层 rename），工具包照常装完。搬的只是用户自己 pip / npm -g 装的包，
      * 跳过不影响工具包本身能用。
      */
-    private void carryOverOnce(File old) throws IOException {
+    private void carryOverOnce(File old, boolean keepComponents, String identity) throws IOException {
         File tryF = new File(env.files, CARRY_TRY);
         if (tryF.exists()) {
             carrySkipped = true;
@@ -743,7 +851,7 @@ final class Installer {
             o.write(("{\"at\":" + System.currentTimeMillis() + "}\n").getBytes(StandardCharsets.UTF_8));
             o.getFD().sync();                          // 要在卡住之前落到盘上，否则下次看不见
         }
-        carryOver(old, env.usr);
+        carryOver(old, env.usr, keepComponents, identity);
         tryF.delete();
     }
 
@@ -760,16 +868,20 @@ final class Installer {
      */
     void uninstallDevkit() throws IOException {
         File trash = usrTrash();
-        if (trash.exists()) deleteTree(trash);
-        if (env.usr.exists() && !env.usr.renameTo(trash)) throw new IOException(Tr.t("换名失败: ") + env.usr);
+        clearDirSlot(trash);
+        if (existsEntry(env.usr)) renameOrThrow(env.usr, trash, env.usr.getPath());
         ui.step(Tr.t("删除开发工具包文件…"));
         deleteTree(trash);
         deleteTree(new File(env.files, "components"));
         deleteTree(new File(env.files, "devkit-stage"));
     }
 
-    /** 卸载删到一半被打断留下的 usr.trash：启动时顺手删掉 */
-    void dropTrash() { deleteTree(usrTrash()); }
+    /** 卸载删到一半被打断留下的 usr.trash，及此前换名让位留下的 *.stuck-*：启动时顺手清理 */
+    void dropTrash() {
+        deleteTree(usrTrash());
+        File[] stuck = env.files.listFiles((d, n) -> n.startsWith("usr.old.stuck-") || n.startsWith("usr.trash.stuck-") || n.startsWith("usr.new.stuck-"));
+        if (stuck != null) for (File f : stuck) deleteTree(f);
+    }
 
     /** 卸载 Claude Code：删掉 install-claude.mjs 装的各个版本，记下「用户卸了」（不再自动装回）。~/.claude 里的登录、会话、设置不动 */
     void uninstallClaude() throws IOException {
@@ -791,8 +903,8 @@ final class Installer {
         boolean did = false;
         recovered = null;
         // 断在两次换名之间：旧版已换下、新版（校验过的）还没换上
-        if (!env.usr.exists() && neu.isDirectory() && new File(neu, PENDING).isFile()) {
-            if (!neu.renameTo(env.usr)) throw new IOException(Tr.t("换名失败: ") + neu);
+        if (!existsEntry(env.usr) && neu.isDirectory() && new File(neu, PENDING).isFile()) {
+            renameOrThrow(neu, env.usr, neu.getPath());
             did = true;
             recovered = Tr.t("两次换名之间被打断：把已校验的新版换上");
         }
@@ -906,41 +1018,130 @@ final class Installer {
     }
 
     /**
-     * 更新工具包时，把用户自己装进 $PREFIX 的东西搬到新目录：pip（不带 --user）、npm -g 装的包和它们的命令。
-     * 判断"用户自己装的"：不在旧工具包任何一个包的文件清单（var/lib/dpkg/info/*.list）里，且新工具包里没有同名的。
-     * Python 小版本变了就不搬 site-packages（编译过的扩展对不上新解释器）。
+     * 更新工具包时，把用户自己装进 $PREFIX 的东西搬到新目录：pip（不带 --user）、npm -g 装的包和它们的命令，
+     * 以及用户自己在 etc / share / var / opt 这些地方放的文件（0.6.9 审计 14-02：以前只搬 bin、lib/node_modules、
+     * site-packages 三处，其余位置的用户内容随着旧目录一起删掉了）。
+     * 判断"用户自己装的"：不在旧工具包的任何一份清单里 —— dpkg 的 var/lib/dpkg/info/*.list、底座与各模块的
+     * FILES / MANIFEST / MANIFEST.local、组件的 MANIFEST 与界面那边的安装记录（files/components/*.json）。
+     * 口径照网关的 gw/orphans.mjs baseOwnedPaths：旧工具包的文件一个都不能当用户内容搬进新版。
+     * Python 小版本变了就不搬 lib/python3.X（编译过的扩展对不上新解释器）；tmp 与安装器自己的标记不搬。
      */
-    private void carryOver(File old, File neu) {
+    private void carryOver(File old, File neu, boolean keepComponents, String identity) {
+        carryOver(old, neu, env.files, keepComponents, identity, ui);
+    }
+
+    /** carryOver 的实体。静态、只收目录：回归测试直接调，不用造 Android Context。
+     *  identity 是本版工具包的身份（.devkit-pending 的 sha256）；keepComponents 时只认领这个身份上的组件记录。 */
+    static void carryOver(File old, File neu, File filesDir, boolean keepComponents, String identity, Progress ui) {
+        // 组件记录 / 包内 MANIFEST 认领的路径：同一版重装时要跟着搬；换版本时要当旧工具包的东西删掉。
+        // 以前同一版重装只跳过了「把它们加进 owned」这一步，但组件自己的 dpkg 清单（gh.list 等）仍被当成底座，
+        // 清单里的文件照样不搬 —— gh 这类经 dpkg 装的组件重装后仍然是坏的（0.6.11 补丁漏的就是这条路径）
+        java.util.Set<String> compFiles = new java.util.HashSet<>();
+        addComponents(compFiles, old, filesDir, keepComponents ? identity : null);
         java.util.Set<String> owned = new java.util.HashSet<>();
+        // dpkg 清单：写的是 /data/data/<包名>/files/usr/…，而 env.usr 是 /data/user/0/…：只比 usr/ 之后的相对路径。
+        // 0.3.9 及以前直接拿绝对路径比，一条都对不上，旧工具包和旧组件 bin/ 下的东西全被当成用户的搬了过来
         File[] lists = new File(old, "var/lib/dpkg/info").listFiles((d, n) -> n.endsWith(".list"));
         if (lists != null) for (File l : lists) {
-            // 清单里写的是 /data/data/<包名>/files/usr/…，而 env.usr 是 /data/user/0/…：只比 usr/ 之后的相对路径。
-            // 0.3.9 及以前直接拿绝对路径比，一条都对不上，旧工具包和旧组件 bin/ 下的东西全被当成用户的搬了过来
+            // 同一版重装：组件自己带的包清单不算底座的，否则它列的文件全被留在旧目录里删掉
+            if (keepComponents && compFiles.contains("var/lib/dpkg/info/" + l.getName())) continue;
             try {
-                for (String line : java.nio.file.Files.readAllLines(l.toPath())) {
-                    int i = line.indexOf("/files/usr/");
-                    if (i >= 0) owned.add(line.trim().substring(i + 11));
-                }
+                for (String line : java.nio.file.Files.readAllLines(l.toPath())) addOwned(owned, line);
             }
             catch (IOException ignored) {}
         }
-        java.util.List<String> dirs = new java.util.ArrayList<>(java.util.Arrays.asList("bin", "lib/node_modules"));
-        File[] py = new File(old, "lib").listFiles((d, n) -> n.matches("python3\\.\\d+"));
-        if (py != null) for (File p : py) if (new File(neu, "lib/" + p.getName()).isDirectory()) dirs.add("lib/" + p.getName() + "/site-packages");
-        int n = 0;
-        for (String d : dirs) {
-            File[] kids = new File(old, d).listFiles();
-            if (kids == null) continue;
-            for (File k : kids) {
-                String rel = d + "/" + k.getName();
-                if (owned.contains(rel)) continue;
-                File to = new File(neu, rel);
-                if (to.exists() || isSymlink(to)) continue;
-                to.getParentFile().mkdirs();
-                if (k.renameTo(to)) n++;
-            }
+        // 底座与各模块自己的清单（MANIFEST 行是「sha 大小 相对路径」，FILES 是纯路径）
+        addManifest(owned, new File(old, MANIFEST));
+        addManifest(owned, new File(old, LOCAL_MANIFEST));
+        addPaths(owned, new File(old, "libexec/devkit/FILES"));
+        File[] ms = new File(old, "libexec/devkit/modules").listFiles();
+        if (ms != null) for (File m : ms) {
+            addPaths(owned, new File(m, "FILES"));
+            for (String f : new String[]{"MANIFEST", "MANIFEST.local"}) addManifest(owned, new File(m, f));
         }
-        if (n > 0) ui.step(Tr.f("保留了你自己装进工具包的 {0} 项（pip / npm -g 等）", n));
+        // 换版本：组件文件是旧工具包上的，不能搬（新工具包里的同名文件也照旧不覆盖）；同一版重装：不认领，留给 moveUser 搬
+        if (!keepComponents) owned.addAll(compFiles);
+        // 整棵都没人认领的目录一次 rename 搬走，不用逐个文件走（lib / share 下动辄几万个文件）
+        java.util.Set<String> ownedDirs = new java.util.HashSet<>();
+        for (String rel : owned) for (int i = rel.lastIndexOf('/'); i > 0; i = rel.lastIndexOf('/', i - 1)) ownedDirs.add(rel.substring(0, i));
+        int n = moveUser(old, neu, "", owned, ownedDirs);
+        if (n > 0 && ui != null) ui.step(Tr.f("保留了你自己装进工具包的 {0} 项", n));
+    }
+
+    /** 组件认领的路径：包内 MANIFEST + 界面那边的安装记录（files/components/<id>.json 的 files / shared）。
+     *  onlyBase 非空时只收这个工具包身份上的记录（旧工具包留下的记录不能拿来认领）。 */
+    private static void addComponents(java.util.Set<String> owned, File old, File filesDir, String onlyBase) {
+        File[] cs = new File(old, "libexec/devkit/components").listFiles();
+        if (cs != null) for (File cmp : cs) addManifest(owned, new File(cmp, "MANIFEST"));
+        File[] recs = new File(filesDir, "components").listFiles((d, n) -> n.endsWith(".json"));
+        if (recs != null) for (File r : recs) {
+            try {
+                JSONObject j = new JSONObject(new String(java.nio.file.Files.readAllBytes(r.toPath()), StandardCharsets.UTF_8));
+                if (onlyBase != null) {
+                    String base = j.optString("base", "");
+                    if (!base.isEmpty() && !base.equals(onlyBase)) continue;
+                }
+                for (String k : new String[]{"files", "shared"}) {
+                    org.json.JSONArray a = j.optJSONArray(k);
+                    if (a != null) for (int i = 0; i < a.length(); i++) addOwned(owned, a.optString(i, ""));
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /** 清单里的一行 → 相对 $PREFIX 的路径：绝对路径取出 /files/usr/ 之后的部分，去掉 ./ 与结尾的 / */
+    private static void addOwned(java.util.Set<String> owned, String line) {
+        if (line == null) return;
+        line = line.trim();
+        int i = line.indexOf("/files/usr/");
+        if (i >= 0) line = line.substring(i + 11);
+        else if (line.startsWith("./")) line = line.substring(2);
+        while (line.endsWith("/")) line = line.substring(0, line.length() - 1);
+        if (line.isEmpty() || line.startsWith("/") || line.contains("../")) return;
+        owned.add(line);
+    }
+
+    /** MANIFEST 格式：每行「sha256 大小 相对路径」（路径里允许有空格，取剩下的全部） */
+    private static void addManifest(java.util.Set<String> owned, File f) {
+        try {
+            for (String line : java.nio.file.Files.readAllLines(f.toPath())) {
+                String[] p = line.split(" ", 3);
+                if (p.length == 3) addOwned(owned, p[2]);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    /** FILES 格式：每行一个相对路径 */
+    private static void addPaths(java.util.Set<String> owned, File f) {
+        try { for (String line : java.nio.file.Files.readAllLines(f.toPath())) addOwned(owned, line); }
+        catch (Exception ignored) {}
+    }
+
+    /** 搬 old 里没人认领的文件到 neu。整棵没人认领、新工具包也没有同名的目录一次 rename；同名的目录下钻，只搬里面多出来的 */
+    private static int moveUser(File old, File neu, String relDir, java.util.Set<String> owned, java.util.Set<String> ownedDirs) {
+        File[] kids = new File(old, relDir).listFiles();
+        if (kids == null) return 0;
+        int n = 0;
+        for (File k : kids) {
+            String rel = relDir.isEmpty() ? k.getName() : relDir + "/" + k.getName();
+            // 安装器自己的东西：tmp、完成标记、清单，以及各模块的 .ok / MANIFEST.local（新版 first-run 会重写；
+            // 搬过去会让没装的模块看着像装好了）。dpkg 数据库也不搬：里面的包清单只用来认主
+            if (rel.equals("tmp") || rel.equals(".devkit-ok") || rel.equals(".devkit-manifest") || rel.equals(".devkit-relocated")
+                || rel.equals("var/lib/dpkg") || rel.equals("libexec/devkit/modules.json")
+                || (rel.startsWith("libexec/devkit/modules/") && (rel.endsWith("/.ok") || rel.endsWith("/MANIFEST.local")))) continue;
+            // 解释器小版本变了：编译过的扩展搬过去也加载不了，整棵 lib/python3.X 不动（和以前的 site-packages 口径一致）
+            if (rel.matches("lib/python3\\.\\d+") && !new File(neu, rel).isDirectory()) continue;
+            boolean dir = k.isDirectory() && !isSymlink(k);
+            boolean mine = !owned.contains(rel) && !(dir && ownedDirs.contains(rel));
+            File to = new File(neu, rel);
+            if (mine && !to.exists() && !isSymlink(to)) {
+                File p = to.getParentFile();
+                if (p != null) p.mkdirs();
+                if (k.renameTo(to)) { n++; continue; }
+            }
+            if (dir) n += moveUser(old, neu, rel, owned, ownedDirs);
+        }
+        return n;
     }
 
     /** glibc 版程序（官方 Claude Code）解析域名靠它；安卓没有 /etc/resolv.conf */
@@ -961,29 +1162,62 @@ final class Installer {
     }
 
     int run(String... cmd) throws IOException {
-        ProcessBuilder pb = new ProcessBuilder(env.cmd(cmd));
-        env.apply(pb.environment());
+        ProcessBuilder pb = env.proc(cmd);
+        pb.environment().remove("CCAPP_TOKEN_FILE");
         pb.directory(env.home);
         pb.redirectErrorStream(true);
         Process p = pb.start();
-        BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
-        for (String l; (l = r.readLine()) != null; ) {
-            // 脚本用 "@progress 已下 总量" 报进度：画进度条，不进日志
-            if (l.startsWith("@progress ")) {
-                String[] p2 = l.split(" ");
-                try { ui.bytes(Long.parseLong(p2[1]), Long.parseLong(p2[2])); } catch (Exception ignored) {}
-                continue;
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            for (String l; (l = r.readLine()) != null; ) {
+                // 脚本用 "@progress 已下 总量" 报进度：画进度条，不进日志
+                if (l.startsWith("@progress ")) {
+                    String[] p2 = l.split(" ");
+                    try { ui.bytes(Long.parseLong(p2[1]), Long.parseLong(p2[2])); } catch (Exception ignored) {}
+                    continue;
+                }
+                ui.step(l);
             }
-            ui.step(l);
+            return p.waitFor();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        } finally {
+            try { p.getOutputStream().close(); } catch (IOException ignored) {}
+            if (p.isAlive()) p.destroyForcibly();
         }
-        try { return p.waitFor(); } catch (InterruptedException e) { throw new IOException(e); }
     }
 
     // ── tar（ustar + GNU 长名 + pax）────────────────────────────────────
+    interface TarFs {
+        void chmod(File f, int mode) throws IOException;
+        void symlink(String target, File link) throws IOException;
+        void link(File existing, File link) throws IOException;
+    }
+
+    static final TarFs OS_FS = new TarFs() {
+        @Override public void chmod(File f, int mode) throws IOException {
+            try { Os.chmod(f.getPath(), mode); }
+            catch (android.system.ErrnoException e) { throw new IOException(f.getPath() + ": " + e.getMessage(), e); }
+        }
+        @Override public void symlink(String target, File link) throws IOException {
+            try { Os.symlink(target, link.getPath()); }
+            catch (android.system.ErrnoException e) { throw new IOException(link.getPath() + ": " + e.getMessage(), e); }
+        }
+        @Override public void link(File existing, File link) throws IOException {
+            try { Os.link(existing.getPath(), link.getPath()); }
+            catch (android.system.ErrnoException e) { throw new IOException(link.getPath() + ": " + e.getMessage(), e); }
+        }
+    };
+
     private void untar(InputStream in, File root, String strip) throws IOException {
+        untar(in, root, strip, OS_FS);
+    }
+
+    static void untar(InputStream in, File root, String strip, TarFs fs) throws IOException {
         byte[] h = new byte[512];
         String longName = null, longLink = null;
         String rootPath = root.getCanonicalPath();
+        java.nio.file.Path rootNorm = root.toPath().toAbsolutePath().normalize();
         while (true) {
             if (!readFully(in, h)) break;
             if (allZero(h)) break;
@@ -997,13 +1231,14 @@ final class Installer {
                 if (type == 'L') longName = cstr(body, 0, body.length);
                 else if (type == 'K') longLink = cstr(body, 0, body.length);
                 else if (type == 'x') {
-                    String pax = new String(body, StandardCharsets.UTF_8);
-                    for (int i = 0; i < pax.length(); ) {
-                        int sp = pax.indexOf(' ', i), len;
+                    // 长度是字节数（含中文的路径一个字三字节）：在字节上往前走，切出一条再按 UTF-8 解（#104 05-006）
+                    for (int i = 0; i < body.length; ) {
+                        int sp = i, len;
+                        while (sp < body.length && body[sp] != ' ') sp++;
                         // 每条是「长度 空格 键=值 换行」：长度读不出、不往前走、越过结尾都算坏包，抛 IOException 走清理
-                        try { len = Integer.parseInt(pax.substring(i, sp)); } catch (RuntimeException e) { throw new IOException(Tr.t("tar 损坏：pax 记录格式不对")); }
-                        if (len <= sp - i + 1 || i + len > pax.length()) throw new IOException(Tr.t("tar 损坏：pax 记录格式不对"));
-                        String kv = pax.substring(sp + 1, i + len - 1);
+                        try { len = Integer.parseInt(new String(body, i, sp - i, StandardCharsets.US_ASCII)); } catch (RuntimeException e) { throw new IOException(Tr.t("tar 损坏：pax 记录格式不对")); }
+                        if (sp >= body.length || len <= sp - i + 1 || i + len > body.length) throw new IOException(Tr.t("tar 损坏：pax 记录格式不对"));
+                        String kv = new String(body, sp + 1, i + len - 1 - (sp + 1), StandardCharsets.UTF_8);
                         int eq = kv.indexOf('=');
                         if (kv.startsWith("path=")) longName = kv.substring(eq + 1);
                         if (kv.startsWith("linkpath=")) longLink = kv.substring(eq + 1);
@@ -1021,46 +1256,52 @@ final class Installer {
             name = name.substring(strip.length());
             if (name.isEmpty() || name.equals("/")) { skip(in, size); continue; }
             File f = new File(root, name);
-            // 比前缀要带上分隔符：只比 rootPath 的话 usr.newEvil/x 也算在 usr 里头（审查 低5）
-            // 链接条目查的是它「放在哪」（父目录），指向哪不限：工具包里本来就有指到 usr 外的链接，顺着它写文件时上面这条照样拦（审查 10-29 L11）
+            java.nio.file.Path fNorm = f.toPath().toAbsolutePath().normalize();
+            if (!fNorm.startsWith(rootNorm) || fNorm.equals(rootNorm)) throw new IOException(Tr.t("越界条目: ") + name);
+            // 比前缀要带上分隔符：只比 rootPath 的话 usr.newEvil/x 也算在 usr 里头（审查 低5）；
+            // 链接条目查的是它「放在哪」（父目录），指向哪不限：工具包里本来就有指到最终 usr 路径（usr.new 解包期）或系统路径的合法软链；
+            // Wave 3 1.5：写文件/建目录/硬链前拦截已有软链与祖先软链，确保悬空或指向 rootPath 外的软链绝不能被后续条目跟随写入/chmod
             if (!inside(type == '2' ? f.getParentFile() : f, rootPath)) throw new IOException(Tr.t("越界条目: ") + name);
-            try {
-                switch (type) {
-                    case '5':
-                        f.mkdirs();
-                        Os.chmod(f.getPath(), (mode & 0777) | 0700);
-                        break;
-                    case '2':
-                        f.getParentFile().mkdirs();
-                        f.delete();
-                        Os.symlink(link, f.getPath());
-                        break;
-                    case '1': {
-                        String target = link.startsWith("./") ? link.substring(2) : link;
-                        if (target.startsWith(strip)) target = target.substring(strip.length());
-                        File tf = new File(root, target);
-                        if (!inside(tf, rootPath)) throw new IOException(Tr.t("越界条目: ") + name);
-                        f.getParentFile().mkdirs();
-                        f.delete();
-                        Os.link(tf.getPath(), f.getPath());
-                        break;
-                    }
-                    case '0': case '7': {
-                        f.getParentFile().mkdirs();
-                        try (OutputStream o = new FileOutputStream(f)) { copy(in, o, size); }
-                        pad(in, size);
-                        Os.chmod(f.getPath(), (mode & 0777) | 0600);
-                        // 保留包里的修改时间。不保留的话一律是解包那一刻，先后全凭解包顺序 ——
-                        // gdb 内嵌的 Guile 一看 .scm 比编译好的 .go 新，就逐个重编译（而编译器本身用不了），
-                        // 表现为 gdb 任何参数都无输出、原地空转烧 CPU。make 之类按时间戳判断的工具也会被搅乱。
-                        if (mtime > 0) f.setLastModified(mtime * 1000);
-                        continue;
-                    }
-                    default:
-                        break;
+            if (hasSymlinkBetween(root, f.getParentFile())) throw new IOException(Tr.t("越界条目: ") + name);
+            switch (type) {
+                case '5':
+                    if (isSymlinkPath(f)) throw new IOException(Tr.t("越界条目: ") + name);
+                    f.mkdirs();
+                    if (isSymlinkPath(f) || hasSymlinkBetween(root, f) || !inside(f, rootPath)) throw new IOException(Tr.t("越界条目: ") + name);
+                    fs.chmod(f, (mode & 0777) | 0700);
+                    break;
+                case '2':
+                    f.getParentFile().mkdirs();
+                    if (hasSymlinkBetween(root, f.getParentFile()) || !inside(f.getParentFile(), rootPath)) throw new IOException(Tr.t("越界条目: ") + name);
+                    java.nio.file.Files.deleteIfExists(f.toPath());
+                    fs.symlink(link, f);
+                    break;
+                case '1': {
+                    String target = link.startsWith("./") ? link.substring(2) : link;
+                    if (target.startsWith(strip)) target = target.substring(strip.length());
+                    File tf = new File(root, target);
+                    if (!inside(tf, rootPath) || isSymlinkPath(tf) || hasSymlinkBetween(root, tf)) throw new IOException(Tr.t("越界条目: ") + name);
+                    f.getParentFile().mkdirs();
+                    if (hasSymlinkBetween(root, f.getParentFile()) || !inside(f.getParentFile(), rootPath)) throw new IOException(Tr.t("越界条目: ") + name);
+                    f.delete();
+                    fs.link(tf, f);
+                    break;
                 }
-            } catch (android.system.ErrnoException e) {
-                throw new IOException(name + ": " + e.getMessage());
+                case '0': case '7': {
+                    if (isSymlinkPath(f)) throw new IOException(Tr.t("越界条目: ") + name);
+                    f.getParentFile().mkdirs();
+                    if (isSymlinkPath(f) || hasSymlinkBetween(root, f) || !inside(f, rootPath)) throw new IOException(Tr.t("越界条目: ") + name);
+                    try (OutputStream o = new FileOutputStream(f)) { copy(in, o, size); }
+                    pad(in, size);
+                    fs.chmod(f, (mode & 0777) | 0600);
+                    // 保留包里的修改时间。不保留的话一律是解包那一刻，先后全凭解包顺序 ——
+                    // gdb 内嵌的 Guile 一看 .scm 比编译好的 .go 新，就逐个重编译（而编译器本身用不了），
+                    // 表现为 gdb 任何参数都无输出、原地空转烧 CPU。make 之类按时间戳判断的工具也会被搅乱。
+                    if (mtime > 0) f.setLastModified(mtime * 1000);
+                    continue;
+                }
+                default:
+                    break;
             }
             skip(in, size);
         }
@@ -1069,6 +1310,25 @@ final class Installer {
     private static boolean inside(File f, String rootPath) throws IOException {
         String p = f.getCanonicalPath();
         return p.equals(rootPath) || p.startsWith(rootPath + File.separator);
+    }
+
+    static boolean isSymlinkPath(File f) {
+        if (f == null) return false;
+        try { return java.nio.file.Files.isSymbolicLink(f.toPath()); }
+        catch (Exception e) { return false; }
+    }
+
+    /** 检查从 root（不含）到 f（含）之间是否存在符号链接，防止沿既有符号链接把目录或文件写到 rootPath 之外。 */
+    static boolean hasSymlinkBetween(File root, File f) {
+        if (root == null || f == null) return true;
+        java.nio.file.Path rootNorm = root.toPath().toAbsolutePath().normalize();
+        java.nio.file.Path curNorm = f.toPath().toAbsolutePath().normalize();
+        if (!curNorm.startsWith(rootNorm)) return true;
+        for (File cur = curNorm.toFile(); cur != null; cur = cur.getParentFile()) {
+            if (cur.toPath().toAbsolutePath().normalize().equals(rootNorm)) return false;
+            if (isSymlinkPath(cur)) return true;
+        }
+        return true;
     }
 
     private static boolean readFully(InputStream in, byte[] b) throws IOException {
@@ -1129,12 +1389,46 @@ final class Installer {
     }
 
     static void deleteTree(File f) {
-        if (f == null || !f.exists() && !isSymlink(f)) return;
-        if (f.isDirectory() && !isSymlink(f)) {
+        if (f == null) return;
+        android.system.StructStat st;
+        try { st = Os.lstat(f.getPath()); }
+        catch (Exception e) { return; }
+        if ((st.st_mode & 0170000) == 0040000) {
+            // 只读目录（如 go/pkg/mod 的 0555）会让子项删除失败、整棵 usr.old 删不掉，进而导致后续 usr 换名 ENOTEMPTY
+            if ((st.st_mode & 0700) != 0700) {
+                try { Os.chmod(f.getPath(), 0700); } catch (Exception ignored) {}
+            }
             File[] kids = f.listFiles();
             if (kids != null) for (File k : kids) deleteTree(k);
         }
         f.delete();
+    }
+    private static boolean existsEntry(File f) {
+        if (f == null) return false;
+        try { Os.lstat(f.getPath()); return true; }
+        catch (Exception e) { return false; }
+    }
+    private static void clearDirSlot(File dir) {
+        deleteTree(dir);
+        if (!existsEntry(dir)) return;
+        // 内部有只读或异属主残留删不干净时，整棵移走让出目标名，避免后续 rename 报 ENOTEMPTY 卡死重装与修复
+        File parent = dir.getParentFile();
+        if (parent == null) return;
+        File stuck = new File(parent, dir.getName() + ".stuck-" + System.currentTimeMillis());
+        try {
+            Os.rename(dir.getPath(), stuck.getPath());
+            android.util.Log.w("Installer", "无法彻底删除 " + dir + "，已移至 " + stuck);
+        } catch (Exception e) {
+            android.util.Log.w("Installer", "清理目标位失败 " + dir + ": " + e.getMessage());
+        }
+    }
+    private static void renameOrThrow(File from, File to, String label) throws IOException {
+        try {
+            Os.rename(from.getPath(), to.getPath());
+        } catch (android.system.ErrnoException e) {
+            android.util.Log.w("Installer", "rename " + from + " -> " + to + " 失败: " + e.getMessage());
+            throw new IOException(Tr.t("换名失败: ") + label + " (" + e.getMessage() + ")", e);
+        }
     }
     private static boolean isSymlink(File f) {
         try { return (Os.lstat(f.getPath()).st_mode & 0170000) == 0120000; }

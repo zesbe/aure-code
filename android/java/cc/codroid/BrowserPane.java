@@ -58,16 +58,20 @@ public class BrowserPane extends LinearLayout {
     private final Activity act;
     private final Host host;
     private final int fileReq;
+    private final boolean webTool;
+    private final String prefsName;
     final WebView web;
     private final EditText bar;
     private final ProgressBar prog;
     private final TextView back, fwd;
     private ValueCallback<Uri[]> fileCb;
 
+    public BrowserPane(Activity a, Host h, int fileReq) { this(a, h, fileReq, false); }
+
     @SuppressLint("SetJavaScriptEnabled")
-    public BrowserPane(Activity a, Host h, int fileReq) {
+    public BrowserPane(Activity a, Host h, int fileReq, boolean tool) {
         super(a);
-        act = a; host = h; this.fileReq = fileReq;
+        act = a; host = h; this.fileReq = fileReq; webTool = tool; prefsName = tool ? "webtool" : PREFS;
         boolean night = night(a);
         // 和对话界面同一套色（style.css 的 --bg / --fg / --bg3 / --fg3 / --accent，跟着风格走）
         int bg = pal(a, night, "bg");
@@ -100,10 +104,11 @@ public class BrowserPane extends LinearLayout {
         bar.setImeOptions(EditorInfo.IME_ACTION_GO);
         bar.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
         bar.setSelectAllOnFocus(true);
-        devtools = a.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(DEVTOOLS, false);
+        devtools = !webTool && a.getSharedPreferences(prefsName, Context.MODE_PRIVATE).getBoolean(DEVTOOLS, false);
         final TextView dt = btn("</>", fg, Tr.t("开发者工具"));
         dt.setTextSize(13);
         dt.setAlpha(devtools ? 1f : 0.45f);
+        dt.setVisibility(webTool ? View.GONE : View.VISIBLE);
         pickBtn = btn("⌖", fg, Tr.t("选取元素"));
         pickBtn.setVisibility(devtools ? View.VISIBLE : View.GONE);
         TextView ext = btn("↗", fg, Tr.t("用系统浏览器打开"));
@@ -125,8 +130,8 @@ public class BrowserPane extends LinearLayout {
         web.setBackgroundColor(night ? bg : Color.WHITE);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
+        s.setDomStorageEnabled(!webTool || android.os.Build.VERSION.SDK_INT >= 28);
+        s.setDatabaseEnabled(!webTool || android.os.Build.VERSION.SDK_INT >= 28);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
         s.setBuiltInZoomControls(true);
@@ -135,8 +140,8 @@ public class BrowserPane extends LinearLayout {
         s.setMediaPlaybackRequiresUserGesture(true);
         s.setAllowFileAccess(false);                 // 网页不许读本机文件
         s.setAllowContentAccess(false);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+        s.setMixedContentMode(webTool ? WebSettings.MIXED_CONTENT_NEVER_ALLOW : WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, !webTool);
         addView(web, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
 
         web.setWebViewClient(new WebViewClient() {
@@ -148,7 +153,10 @@ public class BrowserPane extends LinearLayout {
             // 界面专用地址（任何端口）和网关端口：子资源、iframe、XHR 也一律不许碰（GHSA-hwmm 第 1 项）。
             // 这里和界面共用 CookieManager，专用地址上的会话 Cookie 不分端口，放过去就被那个端口上的应用收走了
             @Override public android.webkit.WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
-                return forbidden(r.getUrl().toString()) ? MainActivity.blocked() : null;
+                String url = r.getUrl().toString();
+                boolean allow = webTool && (r.isForMainFrame() ? WebToolActivity.allowed(url) : WebToolActivity.allowedResource(url));
+                boolean block = webTool ? !allow : forbidden(url);
+                return block ? MainActivity.blocked() : null;
             }
             @Override public void onPageStarted(WebView v, String url, Bitmap icon) { Log.i(TAG, "start " + logUrl(url)); pickStop(); shown(url); }
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
@@ -163,7 +171,7 @@ public class BrowserPane extends LinearLayout {
                 Log.i(TAG, "finish " + logUrl(url));
                 if (devtools) injectDevtools();
                 shown(url);
-                act.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(LAST, url).apply();
+                act.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().putString(LAST, url).apply();
             }
             @Override public void doUpdateVisitedHistory(WebView v, String url, boolean reload) { shown(url); }
         });
@@ -189,7 +197,7 @@ public class BrowserPane extends LinearLayout {
         reload.setOnClickListener(new OnClickListener() { @Override public void onClick(View v) { web.reload(); } });
         dt.setOnClickListener(new OnClickListener() { @Override public void onClick(View v) {
             devtools = !devtools;
-            act.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(DEVTOOLS, devtools).apply();
+            act.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().putBoolean(DEVTOOLS, devtools).apply();
             dt.setAlpha(devtools ? 1f : 0.45f);
             pickBtn.setVisibility(devtools ? View.VISIBLE : View.GONE);
             pickStop();
@@ -227,7 +235,8 @@ public class BrowserPane extends LinearLayout {
         String skin = ui.getString("skin", "native");
         boolean qs = "qiusuo".equals(skin);
         String[] keys = { "bg", "card", "field", "line", "fg", "dim", "hint", "accent" };
-        String own = "shise".equals(skin) ? ui.getString(night ? "pal_dark" : "pal_light", "") : "";
+        String own = "shise".equals(skin) ? ui.getString(night ? "pal_dark" : "pal_light", "")
+            : "goucheng".equals(skin) && !night ? ui.getString("gc_pal_light", "") : "";   // 构成浅色调过纸色（MainActivity.gcPal）
         String[] v = own.matches("#[0-9a-f]{6}(,#[0-9a-f]{6}){7}") ? own.split(",")
             : "shise".equals(skin)     // 还没算过（刚切过来、界面没起来）：M3 的默认紫
             ? (night ? new String[] { "#141218", "#1d1b20", "#2b2930", "#49454f", "#e6e0e9", "#cac4d0", "#938f99", "#d0bcff" }
@@ -257,7 +266,7 @@ public class BrowserPane extends LinearLayout {
 
     /** 打开 url；为空就回到上次看的那页，没有上次就停在空白页、光标进地址栏 */
     public void load(String u) {
-        if (u == null || u.length() == 0) u = act.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(LAST, null);
+        if (u == null || u.length() == 0) u = act.getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString(LAST, null);
         if (u == null || u.length() == 0) {
             shown("");
             // 空白页：光标直接进地址栏、弹键盘（不然焦点会落在"后退"按钮上）
@@ -298,15 +307,23 @@ public class BrowserPane extends LinearLayout {
     }
 
     /** http/https 留在这里；其余协议（intent:、mailto:、market:、tel: …）交给系统。返回 true = 已处理 */
-    /** 内置浏览器碰不得的地址：界面专用地址的任何端口、各种回环写法下的网关端口 */
+    /** 内置浏览器碰不得的地址：老界面专用地址 127.0.0.2 的任何端口、各种回环写法下的网关端口。
+     *  故意不跟 Env.HOST 的回退走（见 MainActivity.isUiHostDot2）：回退设备上浏览器还得能开本机 127.0.0.1 上的服务 */
     static boolean forbidden(String url) {
         if (url == null) return false;
-        try { if (MainActivity.isUiHost(Uri.parse(url.trim()).getHost())) return true; } catch (Exception e) { return true; }
+        try { if (MainActivity.isUiHostDot2(Uri.parse(url.trim()).getHost())) return true; } catch (Exception e) { return true; }
         return MainActivity.isGatewayUrl(url);
     }
 
     private boolean route(String url) {
         if (url == null) return true;
+        if (webTool) {
+            if (!WebToolActivity.allowed(url)) {
+                Toast.makeText(act, Tr.t("只允许 HTTPS，或 127.0.0.1 / localhost 上的 HTTP 页面"), Toast.LENGTH_LONG).show();
+                return true;
+            }
+            return false;
+        }
         if (forbidden(url)) {
             Toast.makeText(act, Tr.t("这个地址是 cccodroid 自己用的，不能在内置浏览器里打开"), Toast.LENGTH_LONG).show();
             return true;
@@ -354,15 +371,18 @@ public class BrowserPane extends LinearLayout {
     /** 宿主在 onActivityResult 里转过来（请求码是构造时给的 fileReq） */
     public void onResult(int res, Intent data) {
         if (fileCb == null) return;
-        fileCb.onReceiveValue(MainActivity.chooserResult(res, data));
+        fileCb.onReceiveValue(MainActivity.chooserResult(act, res, data));
         fileCb = null;
     }
 
-    /** 网关目录里随包带的前端文件（Eruda、选取脚本） */
+    /** 随 APK 带的前端文件（Eruda、选取脚本）：从 assets 读，不读可写的 files/app，
+     *  否则同 uid 篡改会让脚本注入到用户正在浏览的任意站点（审查 11-05） */
     private String readWeb(String rel) {
-        try {
-            java.io.File f = new java.io.File(act.getFilesDir(), "app/web/" + rel);
-            return new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        try (java.io.InputStream in = act.getAssets().open("app/web/" + rel)) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[16384];
+            for (int n; (n = in.read(b)) > 0; ) bo.write(b, 0, n);
+            return new String(bo.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         } catch (Exception e) { Log.w(TAG, rel + ": " + e); return null; }
     }
     /** 选取模式：不给网页开任何原生接口，由这边隔一会儿去网页里取结果（window.__ccPicked），取到就交给对话界面 */
@@ -391,7 +411,13 @@ public class BrowserPane extends LinearLayout {
     public void restoreState(Bundle b) { web.restoreState(b); }
     public void pause() { web.onPause(); CookieManager.getInstance().flush(); }
     public void resume() { web.onResume(); }
-    public void destroy() { web.stopLoading(); web.setWebChromeClient(null); web.destroy(); }
+    public void destroy() {
+        pickStop();
+        if (fileCb != null) { fileCb.onReceiveValue(null); fileCb = null; }
+        web.stopLoading();
+        web.setWebChromeClient(null);
+        web.destroy();
+    }
 
     private TextView btn(String label, int fg, String desc) {
         TextView t = new TextView(act);

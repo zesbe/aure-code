@@ -65,7 +65,7 @@ function ui(initial = fresh()) {
     querySelector(selector) { if (selector === '[data-bc="eye"]') return nodes.get("bc-eye"); return null; }
     querySelectorAll(selector) { return selector === "input, button" ? this.children.filter((el) => ["INPUT", "BUTTON"].includes(el.tagName)) : []; }
     getClientRects() { return this.closest(".hidden") ? [] : [{}]; }
-    closest(selector) { if (selector === "[data-bc]" && this.dataset.bc) return this; if (selector === ".hidden") { for (let el = this; el; el = el.parentElement) if (el.classList.contains("hidden")) return el; } return null; }
+    closest(selector) { if (selector === "[data-bc]" && this.dataset.bc) return this; if (selector === "button" && this.tagName === "BUTTON") return this; if (selector === ".hidden") { for (let el = this; el; el = el.parentElement) if (el.classList.contains("hidden")) return el; } return null; }
     focus() { document.activeElement = this; }
     reset() { for (const el of nodes.values()) if (el.tagName === "INPUT") { el.value = ""; el.checked = false; } }
   }
@@ -76,7 +76,7 @@ function ui(initial = fresh()) {
     createElement: (tag) => { createdTags.push(String(tag).toUpperCase()); return new Node("", tag); }, querySelectorAll: () => [],
     addEventListener(type, fn) { (listeners.get("doc:" + type) || listeners.set("doc:" + type, []).get("doc:" + type)).push(fn); },
   };
-  let response = initial, nextGet = null, nextPost = null, nextModels = null, backCount = 0, acceptConsent = true;
+  let response = initial, nextGet = null, nextPost = null, nextModels = null, nextRepair = null, backCount = 0, acceptConsent = true;
   const sandbox = {
     URL, AbortController, document, MutationObserver: class { constructor(fn) { observers.push(fn); } observe() {} },
     setTimeout(fn, delay = 0) { const id = ++nextTimer; timers.set(id, { fn, at: now + Number(delay) }); return id; },
@@ -91,15 +91,19 @@ function ui(initial = fresh()) {
       const call = { url, method: opts.method, body, signal: opts.signal };
       calls.push(call);
       guard(() => {
-        assert.ok(["/api/components/openai-bridge/config", "/api/components/openai-bridge/models"].includes(url), "only the real same-origin bridge configuration/models routes are allowed; no provider, inference or session APIs");
+        assert.ok(["/api/components/openai-bridge/config", "/api/components/openai-bridge/models", "/api/components/openai-bridge/repair"].includes(url), "only fixed same-origin bridge routes are allowed; no provider, inference or session APIs");
         assert.equal(opts.cache, "no-store"); assert.equal(opts.credentials, "same-origin");
         if (url.endsWith("/models")) {
           assert.equal(opts.method, "POST"); assert.equal(body.consent, true, "a models request requires explicit current consent");
           assert.equal(get("bc-model-consent").checked, true, "the body flag cannot replace the visible checked opt-in");
-          assert.deepEqual(Object.keys(body).sort(), (body.apiKey === undefined ? ["consent", "endpoint"] : ["apiKey", "consent", "endpoint"]), "model discovery sends no chat, selected model or provider mutation");
+          assert.deepEqual(Object.keys(body).sort(), ["consent", "endpoint", ...(body.apiKey === undefined ? [] : ["apiKey"]), ...(body.provider === undefined ? [] : ["provider"])].sort(), "model discovery sends only the edited API name/address/key and consent, never chat or provider mutation");
           assert.equal(opts.headers["Content-Type"], "application/json");
         }
       });
+      if (url.endsWith("/repair")) {
+        guard(() => { assert.equal(opts.method, "POST"); assert.equal(body.consent, true); assert.deepEqual(Object.keys(body).sort(), body.action === "inspect" ? ["action", "consent"] : ["action", "consent", "ticket"]); });
+        return nextRepair ? nextRepair(call) : reply({ ok: false, code: "REPAIR_UNAVAILABLE" }, 409);
+      }
       if (url.endsWith("/models")) return nextModels ? nextModels(call) : reply({ ok: true, models: [{ id: "synthetic-model" }], truncated: false });
       if (opts.method === "GET" && nextGet) return nextGet();
       if (opts.method === "POST" && nextPost) return nextPost();
@@ -113,7 +117,8 @@ function ui(initial = fresh()) {
     consent(value) { acceptConsent = value; },
     async open(opts = {}) { await sandbox.CCBridgeConfig.open({ anchor: get("anchor"), ...opts }); verify(); },
     close() { const closed = sandbox.CCBridgeConfig.close(); verify(); return closed; },
-    response(value) { response = value; }, read(fn) { nextGet = fn; }, post(fn) { nextPost = fn; }, models(fn) { nextModels = fn; },
+    response(value) { response = value; }, read(fn) { nextGet = fn; }, post(fn) { nextPost = fn; }, models(fn) { nextModels = fn; }, repair(fn) { nextRepair = fn; },
+    repairCalls: () => calls.filter(call => call.url.endsWith("/repair")),
     modelCalls: () => calls.filter((call) => call.url.endsWith("/models")),
     configPosts: () => calls.filter((call) => call.url.endsWith("/config") && call.method === "POST"),
     checkbox: () => [...nodes.values()].find((el) => el.tagName === "INPUT" && el.type === "checkbox"),
@@ -148,6 +153,28 @@ function ui(initial = fresh()) {
       for (const fn of get("bridge-config-panel").listeners.click) fn({ target: node });
       await flush();
     },
+    pointerButton(id) {
+      let prevented = false;
+      for (const fn of get("bridge-config-panel").listeners.mousedown || []) fn({ target: get(id), preventDefault() { prevented = true; } });
+      return prevented;
+    },
+    async modelAction(action, id) {
+      const button = get("bc-selected").children.flatMap((row) => row.children).find((el) => el.dataset.bc === action && el.dataset.model === id);
+      assert.ok(button, `missing model action ${action}/${id}`);
+      if (!button.disabled) for (const fn of get("bridge-config-panel").listeners.click) fn({ target: button });
+      await flush();
+    },
+    async apiAction(action, name) {
+      const button = get("bc-api-list").children.flatMap((row) => row.children).find((el) => el.dataset.bc === action && el.dataset.api === name);
+      assert.ok(button, `missing API action ${action}/${name}`);
+      if (!button.disabled) for (const fn of get("bridge-config-panel").listeners.click) fn({ target: button });
+      await flush();
+    },
+    pickModel(id) {
+      const input = get("bc-model"); input.value = id; document.activeElement = input;
+      for (const fn of input.listeners.focus || []) fn({});
+      for (const key of ["ArrowDown", "Enter"]) for (const fn of input.listeners.keydown || []) fn({ key, isComposing: false, preventDefault() {} });
+    },
     input(name, value) { const el = get("bc-" + name); el.value = value; for (const fn of el.listeners.input || []) fn({ target: el }); },
     change(id, checked) { const el = get(id); assert.ok(el, `missing bridge input: ${id}`); el.checked = checked; for (const fn of el.listeners.change || []) fn({ target: el }); },
     back: () => sandbox.__ccBack(), backCount: () => backCount,
@@ -166,10 +193,10 @@ test("bridge session handoff: real onHello preserves a new-session pin before mo
   const modelQueries = [], refreshes = [], state = { pendingModel: null }, view = { sessionId: "existing-session", runIds: new Set(), cids: new Set(), gen: 0 };
   const box = {
     URL, state, view, Set, Map, t: (s) => s, uiTag: "synthetic-ui", helloCount: 1, busReplay: false, welKeep: null,
-    WROTE: new Map(), TOOL_CARDS: new Map(), PENDING_RESULTS: new Map(), runViews: new Map(),
+    WROTE: new Map(), TOOL_CARDS: new Map(), TOOL_RESULTS: new Map(), clearToolResults() {}, dropCards() {}, PERMS: new Map(), runViews: new Map(),
     histEl: nodes(), liveEl: nodes(), olderEl: nodes(), statEl: nodes(),
-    stripHidden: () => ({}), paintTitle() {}, renderRunStrip() {}, agReset() {}, syncWindow() {}, pickViewRun() {}, renderQueue() {}, paintProjChip() {}, syncInterject() {}, saveUiState() {},
-    applyState() {}, renderSessions() {}, loadOlder() {}, showWelcome() {}, renderInterrupted() {}, calmStatus() {},
+    stripHidden: () => ({}), paintTitle() {}, renderRunStrip() {}, renderPermBar() {}, agReset() {}, syncWindow() {}, pickViewRun() {}, renderQueue() {}, paintProjChip() {}, syncInterject() {}, saveUiState() {},
+    applyState() {}, beginReplay() {}, updateCtx() {}, renderSessions() {}, loadOlder() {}, showWelcome() {}, renderInterrupted() {}, calmStatus() {},
     paintModel() {}, chipName: () => "synthetic-model", loadCtxModel() {}, provChanged() {}, statStop() {}, statLast: {},
     api: async (url) => {
       modelQueries.push(url);
@@ -220,10 +247,11 @@ test("bridge form: card stays inside Extensions, old key is not echoed and save 
   assert.equal(u.get("bc-key").required, false);
   await u.submit();
   assert.deepEqual(u.calls.map((c) => c.method), ["GET", "POST"]);
-  assert.deepEqual(u.calls[1].body, { endpoint: "https://api.example.com/v1", model: "synthetic-model", consent: true });
+  assert.deepEqual(u.calls[1].body, { endpoint: "https://api.example.com/v1", model: "synthetic-model", consent: true,
+    models: [{ id: "synthetic-model", contextWindow: 200000 }] });
   assert.equal(used, 0);
-  assert.equal(u.get("bc-local-state").textContent, "本地已准备好");
-  assert.equal(u.get("bc-remote-state").textContent, "模型推理尚未验证");
+  assert.equal(u.get("bc-local-state").textContent, "本地已就绪");
+  assert.equal(u.get("bc-remote-state").textContent, "未测试对话推理");
   await u.click("use");
   assert.equal(used, 1);
   assert.equal(u.get("tab-ext").classList.contains("bridge-config-open"), false);
@@ -245,8 +273,8 @@ test("bridge form: cancelled explicit data-sharing consent never posts configura
   assert.equal(u.calls.length, 1);
   assert.equal(u.confirms.length, 1);
   assert.match(u.confirms[0], /https:\/\/api\.example\.com/);
-  assert.match(u.confirms[0], /对话、工具结果和图片/);
-  assert.match(u.confirms[0], /不调用远端模型/);
+  assert.match(u.confirms[0], /对话、工具结果与图片/);
+  assert.match(u.confirms[0], /未测试对话推理/);
   assert.equal(u.get("bc-key").value, "synthetic-test-key");
   u.consent(true); u.response(saved()); await u.submit();
   assert.equal(u.calls[1].body.consent, true);
@@ -287,8 +315,8 @@ test("bridge form: displays exact normalization only for root, v1 or full Chat C
 test("bridge form: local readiness is independent of saved configuration; errors retain inputs and never echo server secrets", async () => {
   const u = ui(); await u.open(); fill(u); u.response(saved({ local: { state: "error" } })); await u.submit();
   assert.equal(u.get("bc-use").disabled, true);
-  assert.equal(u.get("bc-local-state").textContent, "配置已保存，但本地桥尚未就绪");
-  assert.match(u.get("bc-notice").textContent, /不会切换接口/);
+  assert.equal(u.get("bc-local-state").textContent, "配置已保存，协议桥未就绪");
+  assert.match(u.get("bc-notice").textContent, /协议桥未就绪.*诊断.*保存配置不会重置恢复次数/);
   await u.click("edit"); u.input("key", "synthetic-new-key");
   u.post(async () => reply({ field: "apiKey", message: "secret-token-must-not-render", apiKey: "synthetic-new-key" }, 400));
   await u.submit();
@@ -299,12 +327,62 @@ test("bridge form: local readiness is independent of saved configuration; errors
   assert.equal(u.get("bc-form").classList.contains("hidden"), false);
 });
 
+for (const code of ["RECOVERY_EXHAUSTED", "PATCH_VERIFICATION_FAILED", "COMPONENT_DISABLED", "LOCAL_START_FAILED", "COMPONENT_UNAVAILABLE", "UPDATE_REQUIRED"]) test(`bridge local fault ${code}: read and repeated saves show diagnosis, never a ready new-session action`, async () => {
+  const data = saved({ localError: code, local: { state: "ready", code } });
+  const u = ui(data); let used = 0;
+  await u.open({ useNew: async () => { used++; } });
+  assert.equal(u.get("bc-use").disabled, true);
+  const message = u.get("bc-notice").textContent;
+  assert.ok(message); assert.equal(message.includes("可修改配置后重试"), false);
+  if (code === "RECOVERY_EXHAUSTED") {
+    assert.equal(u.get("bc-local-state").textContent, "自动恢复已停止");
+    assert.match(message, /自动恢复已停止.*修改配置不会解除.*诊断.*重置恢复次数/);
+  }
+  for (let i = 0; i < 3; i++) {
+    await u.click("edit"); u.response(data); await u.submit();
+    assert.equal(u.get("bc-use").disabled, true);
+    assert.equal(u.get("bc-notice").textContent, message, "save-time notice must not override the fault explanation");
+  }
+  await u.click("use"); assert.equal(used, 0);
+  assert.equal(u.calls.some((c) => /reset|start/.test(c.url)), false);
+});
+
+for (const code of ["RECOVERY_EXHAUSTED", "PATCH_VERIFICATION_FAILED", "COMPONENT_DISABLED", "COMPONENT_UNAVAILABLE", "UPDATE_REQUIRED", "LOCAL_START_FAILED", "provider_save_failed", "unknown-private-code"]) test(`bridge failed save ${code}: a healthy GET never leaves stale ready status after POST failure`, async () => {
+  const u = ui(saved()); let used = 0;
+  await u.open({ useNew: async () => { used++; } });
+  assert.equal(u.get("bc-service-state").textContent, "已就绪");
+  await u.click("edit"); u.input("key", "synthetic-replacement-key");
+  u.post(() => reply({ ok: false, saved: code === "provider_save_failed", localReady: false, code, message: "untrusted-private-save-detail" }, 400));
+  await u.submit();
+  assert.equal(u.get("bc-config-state").textContent, "未确认", "a failed save cannot keep the old successful check");
+  assert.equal(u.get("bc-service-state").textContent, ["provider_save_failed", "unknown-private-code"].includes(code) ? "未确认" : "不可用于新会话");
+  assert.equal(u.get("bc-service-state").classList.contains("bc-ready"), false);
+  assert.equal(u.get("bc-use").disabled, true);
+  assert.equal(u.get("bc-key").value, "synthetic-replacement-key");
+  assert.equal(u.get("bc-form").classList.contains("hidden"), false);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("untrusted-private"), false);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("unknown-private-code"), false);
+  await u.click("use"); assert.equal(used, 0);
+  assert.equal(u.calls.some((c) => /reset|start/.test(c.url)), false);
+});
+
+test("bridge local fault: saved error response uses fixed explanation, not a misleading configuration retry", async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.post(() => reply({ ok: false, saved: true, code: "RECOVERY_EXHAUSTED", message: "untrusted private response" }, 400));
+  await u.submit();
+  assert.match(u.get("bc-notice").textContent, /自动恢复已停止.*修改配置不会解除.*诊断.*重置恢复次数/);
+  assert.equal(u.get("bc-notice").textContent.includes("untrusted"), false);
+  assert.equal(u.configPosts().length, 1);
+});
+
 test("bridge form: absent or malformed component status never enables configuration or a new session", async () => {
   for (const data of [fresh(), { configured: true, hasKey: true }, saved({ installed: false })]) {
     const u = ui(data); await u.open();
     if (!data.installed) {
       assert.equal(u.get("bc-form").classList.contains("hidden"), true);
-      assert.match(u.get("bc-notice").textContent, /先安装或更新/);
+      assert.match(u.get("bc-issue-detail").textContent, /先安装或更新/);
+      assert.equal(u.get("bc-issue").classList.contains("hidden"), false);
+      assert.equal(u.get("bc-package-state").textContent, "暂不可用");
     }
     assert.equal(u.calls.length, 1);
   }
@@ -316,8 +394,10 @@ test("bridge form: config GET 409 BUSY reports retry instead of installation", a
   const u = ui();
   u.read(() => reply({ ok: false, code: "BUSY", message: "synthetic-private-server-detail" }, 409));
   await u.open(); await u.advance(1000);
-  assert.equal(u.get("bc-notice").textContent, "本地桥正在使用或卸载中，请稍后重试；当前会话保持不变。");
-  assert.equal(u.get("bc-notice").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-issue-detail").textContent, "协议桥正忙，请稍后重试。");
+  assert.equal(u.get("bc-issue-title").textContent, "协议桥正忙");
+  assert.equal(u.get("bc-issue").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-notice").classList.contains("hidden"), true);
   assert.equal(u.get("bc-loading").classList.contains("hidden"), true);
   assert.equal(u.get("bc-form").classList.contains("hidden"), true);
   assert.equal(u.get("bc-saved").classList.contains("hidden"), true);
@@ -327,12 +407,19 @@ test("bridge form: config GET 409 BUSY reports retry instead of installation", a
   assert.equal(u.close(), true, "a failed read releases busy state so the user can leave");
 });
 
-test("bridge form: config GET 409 RUNTIME_CONFLICT preserves the existing-install warning instead of installation", async () => {
+test("bridge form: legacy conflict shows an honest unknown check card, not a backup or duplicate-install diagnosis", async () => {
   const u = ui();
   u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", message: "synthetic-private-server-detail" }, 409));
   await u.open(); await u.advance(1000);
-  assert.equal(u.get("bc-notice").textContent, "已有桥安装不能自动迁移，请先备份并由你处理原安装；未覆盖或卸载。");
-  assert.equal(u.get("bc-notice").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-issue-title").textContent, "配置检查未通过");
+  assert.match(u.get("bc-issue-detail").textContent, /配置冲突.*未返回具体项/);
+  assert.equal(u.get("bc-issue-code").textContent, "RUNTIME_CONFLICT · UNKNOWN");
+  assert.equal(u.get("bc-package-state").textContent, "未确认", "old errors cannot prove a usable component entry");
+  assert.equal(u.get("bc-config-state").textContent, "未通过");
+  assert.equal(u.get("bc-service-state").textContent, "未确认", "a conflict is not proof the service has stopped");
+  assert.equal(u.get("bc-backup-help").open, false);
+  assert.equal(u.get("bc-notice").classList.contains("hidden"), true);
+  assert.equal(u.get("bc-issue").classList.contains("hidden"), false);
   assert.equal(u.get("bc-loading").classList.contains("hidden"), true);
   assert.equal(u.get("bc-form").classList.contains("hidden"), true);
   assert.equal(u.get("bc-saved").classList.contains("hidden"), true);
@@ -345,12 +432,13 @@ test("bridge form: config GET 404 or not_installed alone prompts installation; u
   for (const [status, code, expected] of [
     [404, undefined, "请先安装或更新 OpenAI API 本地协议桥组件。"],
     [409, "not_installed", "请先安装或更新 OpenAI API 本地协议桥组件。"],
-    [409, "component_failed", "读取桥配置失败，请返回扩展后重试。"],
-    [409, undefined, "读取桥配置失败，请返回扩展后重试。"],
+    [409, "component_failed", "读取协议桥配置失败，请返回扩展页重试。"],
+    [409, undefined, "读取协议桥配置失败，请返回扩展页重试。"],
   ]) {
     const u = ui(); u.read(() => reply({ ok: false, ...(code ? { code } : {}), message: "synthetic-private-server-detail" }, status));
     await u.open(); await u.advance(1000);
-    assert.equal(u.get("bc-notice").textContent, expected, `${status}/${code || "no-code"}`);
+    assert.equal(u.get("bc-issue-detail").textContent, expected, `${status}/${code || "no-code"}`);
+    assert.equal(u.get("bc-issue").classList.contains("hidden"), false);
     assert.equal(u.get("bc-form").classList.contains("hidden"), true);
     assert.equal(u.get("bc-saved").classList.contains("hidden"), true);
     assert.equal(u.get("bc-loading").classList.contains("hidden"), true);
@@ -364,13 +452,234 @@ test("bridge form: config GET 404 or not_installed alone prompts installation; u
 
 test("bridge form: partial save failure reports saved versus readiness without losing replacement input", async () => {
   const u = ui(); await u.open(); fill(u);
-  u.post(async () => reply({ ok: false, saved: true, localReady: false, code: "RUNTIME_CONFLICT", message: "untrusted-secret-synthetic" }, 409));
+  u.post(async () => reply({ ok: false, saved: true, localReady: false, code: "provider_save_failed", message: "untrusted-secret-synthetic" }, 400));
   await u.submit();
-  assert.match(u.get("bc-notice").textContent, /配置已保存，但本地桥尚未就绪/);
+  assert.match(u.get("bc-notice").textContent, /协议桥未就绪.*诊断/);
   assert.equal(u.get("bc-form").classList.contains("hidden"), false);
   assert.equal(u.get("bc-key").value, "synthetic-test-key");
   assert.equal(u.get("bc-key").type, "password");
   assert.ok(!u.get("bc-notice").textContent.includes("untrusted-secret"));
+});
+
+for (const [code, expected] of [
+  ["RUNTIME_CONFLICT", "配置冲突（旧版组件未返回具体项，可能涉及运行文件、归属标记或接口记录）。"],
+  ["BUSY", "协议桥正忙，请稍后重试。"],
+  ["not_installed", "请先安装或更新 OpenAI API 本地协议桥组件。"],
+  ["unknown-private-code", "保存未完成，请检查本机状态后重试。"],
+]) test(`bridge form: save 409 ${code} reports its fixed reason rather than treating every conflict as busy`, async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.post(() => reply({ ok: false, saved: false, code, message: "untrusted-private-save-detail" }, 409));
+  await u.submit();
+  assert.equal(u.get(code === "unknown-private-code" ? "bc-notice" : "bc-issue-detail").textContent, expected);
+  if (code !== "unknown-private-code") assert.equal(u.get("bc-issue").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-form").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-saved").classList.contains("hidden"), true);
+  assert.equal(u.get("bc-key").value, "synthetic-test-key");
+  assert.equal(u.configPosts().length, 1);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("untrusted-private-save-detail"), false);
+  assert.equal(u.get("bc-notice").textContent.includes("unknown-private-code"), false);
+});
+
+test("bridge form: an ownership conflict after partial save keeps the same GET explanation", async () => {
+  const expected = "配置冲突（旧版组件未返回具体项，可能涉及运行文件、归属标记或接口记录）。";
+  const u = ui(); await u.open(); fill(u);
+  u.post(() => reply({ ok: false, saved: true, localReady: false, code: "RUNTIME_CONFLICT", message: "untrusted-private-save-detail" }, 409));
+  await u.submit();
+  assert.equal(u.get("bc-issue-detail").textContent, expected);
+  assert.match(u.get("bc-issue-hint").textContent, /已写入.*后续步骤未完成/);
+  assert.equal(u.get("bc-key").value, "synthetic-test-key");
+  u.close();
+  u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", message: "untrusted-private-get-detail" }, 409));
+  await u.open();
+  assert.equal(u.get("bc-issue-detail").textContent, expected);
+  assert.match(u.get("bc-issue-hint").textContent, /核对应用与组件版本.*勿直接删改/);
+});
+
+for (const [check, detail] of [
+  ["APP_PROVIDER", /接口地址、认证方式或本地连接记录/],
+  ["APP_MAPPING", /接口映射记录.*未通过/],
+  ["MODEL_LIST", /模型列表格式或内容不一致/],
+  ["OWNERSHIP", /默认运行目录的归属标记不匹配/],
+  ["CONNECTION", /本地服务注册与连接记录不一致/],
+  ["COMPONENT", /未返回具体项/],
+]) test(`bridge checks ${check}: static stage explains the failure without secrets or a guessed cause`, async () => {
+  const u = ui();
+  u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", check, message: "untrusted-private-path-or-key", detail: "do-not-render" }, 409));
+  await u.open();
+  assert.match(u.get("bc-issue-detail").textContent, detail);
+  assert.equal(u.get("bc-issue-code").textContent, "RUNTIME_CONFLICT · " + check);
+  assert.equal(u.get("bc-package-state").textContent, "可用");
+  assert.equal(u.get("bc-service-state").textContent, "未确认");
+  assert.equal(u.get("bc-issue").classList.contains("hidden"), false);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("untrusted-private"), false);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("do-not-render"), false);
+  assert.equal(u.configPosts().length, 0); assert.equal(u.modelCalls().length, 0);
+});
+
+test("bridge checks: unknown diagnostic text cannot become a check name or a fake installed state", async () => {
+  const u = ui(); u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", check: "private-credential-or-path", message: "private-server-text" }, 409));
+  await u.open();
+  assert.equal(u.get("bc-issue-code").textContent, "RUNTIME_CONFLICT · UNKNOWN");
+  assert.equal(u.get("bc-package-state").textContent, "未确认");
+  assert.equal(u.get("bridge-config-panel").textContent.includes("private-"), false);
+});
+
+test("bridge checks: a readable saved model mismatch still marks the configuration check as failed", async () => {
+  const u = ui(saved({ providerId: "", check: "MODEL_LIST", localError: "LOCAL_START_FAILED", local: { state: "ready" } }));
+  await u.open();
+  assert.equal(u.get("bc-config-state").textContent, "未通过");
+  assert.match(u.get("bc-notice").textContent, /已保存的模型列表格式或内容不一致/);
+  assert.equal(u.get("bc-use").disabled, true);
+});
+
+test("bridge checks: App metadata details never mask an authoritative recovery fault", async () => {
+  const u = ui(saved({ localError: "RECOVERY_EXHAUSTED", check: "MODEL_LIST", local: { state: "ready" } }));
+  await u.open();
+  assert.match(u.get("bc-notice").textContent, /自动恢复已停止.*修改配置不会解除/);
+  assert.equal(u.get("bc-service-state").textContent, "不可用于新会话");
+  assert.equal(u.get("bc-use").disabled, true);
+});
+
+test("bridge checks: explicit recheck is one read-only GET, then clears the issue without saves or model calls", async () => {
+  const u = ui(), pending = deferred();
+  u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", check: "APP_PROVIDER" }, 409));
+  await u.open();
+  u.read(() => pending.promise);
+  await u.click("check-again");
+  assert.equal(u.get("bc-check-again").disabled, true);
+  await u.click("check-again");
+  assert.equal(u.calls.length, 2);
+  pending.resolve(reply(saved())); await u.flush();
+  assert.equal(u.get("bc-issue").classList.contains("hidden"), true);
+  assert.equal(u.get("bc-saved").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-package-state").textContent, "可用");
+  assert.equal(u.get("bc-config-state").textContent, "已核对");
+  assert.equal(u.get("bc-service-state").textContent, "已就绪");
+  assert.equal(u.configPosts().length, 0); assert.equal(u.modelCalls().length, 0);
+  assert.equal(u.confirms.length, 0);
+});
+
+test("bridge checks: a declined recheck after a save error preserves draft input and sends no request", async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.post(() => reply({ ok: false, code: "RUNTIME_CONFLICT", check: "APP_PROVIDER" }, 409));
+  await u.submit();
+  assert.equal(u.get("bc-key").value, "synthetic-test-key");
+  const before = u.calls.length; u.consent(false); await u.click("check-again");
+  assert.equal(u.calls.length, before); assert.equal(u.get("bc-key").value, "synthetic-test-key");
+  u.consent(true); u.read(() => reply(saved())); await u.click("check-again"); await u.flush();
+  assert.equal(u.calls.length, before + 1); assert.equal(u.calls.at(-1).method, "GET");
+  assert.equal(u.get("bc-key").value, ""); assert.equal(u.get("bc-issue").classList.contains("hidden"), true);
+});
+
+test("bridge checks: leaving during recheck ignores late responses and never reopens the panel", async () => {
+  const u = ui(), pending = deferred();
+  u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT" }, 409)); await u.open();
+  u.read(() => pending.promise); await u.click("check-again");
+  u.leavePage(); pending.resolve(reply(saved())); await u.flush();
+  assert.equal(u.get("tab-ext").classList.contains("bridge-config-open"), false);
+  assert.equal(u.get("bc-saved").classList.contains("hidden"), true);
+  assert.equal(u.get("bc-key").value, "");
+});
+
+const syntheticRepairPlan = () => ({ ok: true, repair: { available: true, action: "SYNC_APP_METADATA", ticket: "f".repeat(48), expiresIn: 60, changes: ["MODELS"], models: [{ id: "synthetic-model", contextWindow: 1048576 }] } });
+async function conflictUi() {
+  const u = ui(); u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", check: "MODEL_LIST" }, 409)); await u.open(); return u;
+}
+test("bridge repair: opening and rechecking never inspects or applies automatically; explicit inspect only offers a plan", async () => {
+  const u = await conflictUi(); assert.equal(u.repairCalls().length, 0);
+  assert.equal(u.get("bc-repair").classList.contains("hidden"), false);
+  u.repair(() => reply(syntheticRepairPlan())); await u.click("repair-inspect");
+  assert.equal(u.repairCalls().length, 1); assert.equal(u.repairCalls()[0].body.action, "inspect");
+  assert.equal(u.get("bc-repair-plan").classList.contains("hidden"), false);
+  assert.match(u.get("bc-repair-status").textContent, /同步方案已就绪，确认后写入/);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("f".repeat(48)), false, "ticket is never rendered");
+  assert.equal(u.configPosts().length, 0); assert.equal(u.modelCalls().length, 0); assert.equal(u.confirms.length, 0);
+});
+test("bridge repair: cancel or decline does not apply, and fresh confirmation consumes only the planned ticket then reads status", async () => {
+  const u = await conflictUi();
+  u.repair(call => reply(call.body.action === "inspect" ? syntheticRepairPlan() : { ok: true, repaired: true, scope: "APP_METADATA" }));
+  await u.click("repair-inspect"); u.consent(false); await u.click("repair-apply");
+  assert.equal(u.repairCalls().length, 1); assert.equal(u.get("bc-repair-plan").classList.contains("hidden"), false);
+  await u.click("repair-cancel"); assert.equal(u.get("bc-repair-plan").classList.contains("hidden"), true);
+  await u.click("repair-apply"); assert.equal(u.repairCalls().length, 1);
+  await u.click("repair-inspect"); u.consent(true); u.read(() => reply(saved()));
+  await u.click("repair-apply"); await u.flush();
+  assert.equal(u.repairCalls().length, 3); assert.deepEqual(u.repairCalls().at(-1).body, { action: "apply", consent: true, ticket: "f".repeat(48) });
+  assert.equal(u.get("bc-saved").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-notice").classList.contains("hidden"), false);
+  assert.match(u.get("bc-notice").textContent, /已同步/);
+  assert.equal(u.configPosts().length, 0); assert.equal(u.modelCalls().length, 0);
+});
+test("bridge repair: successful apply followed by a failed status read keeps the diagnosis visible without claiming readiness", async () => {
+  const u = await conflictUi();
+  u.repair(call => reply(call.body.action === "inspect" ? syntheticRepairPlan() : { ok: true, repaired: true, scope: "APP_METADATA" }));
+  await u.click("repair-inspect");
+  u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", check: "APP_PROVIDER" }, 409));
+  await u.click("repair-apply"); await u.flush();
+  assert.equal(u.get("bc-issue").classList.contains("hidden"), false);
+  assert.equal(u.get("bc-use").disabled, true);
+  assert.equal(u.get("bc-service-state").textContent, "未确认");
+  assert.equal(u.get("bc-repair-status").textContent.includes("接口记录已同步"), false);
+});
+
+test("bridge repair: expired plan, private diagnostic and malformed plan never expose an apply action", async () => {
+  const u = await conflictUi(); u.repair(() => reply(syntheticRepairPlan())); await u.click("repair-inspect");
+  await u.advance(60001); await u.click("repair-apply"); assert.equal(u.repairCalls().length, 1);
+  assert.match(u.get("bc-repair-status").textContent, /方案已过期/);
+  u.repair(() => reply({ ok: true, repair: { ...syntheticRepairPlan().repair, changes: ["untrusted-private-operation"] } }));
+  await u.click("repair-inspect"); assert.equal(u.get("bc-repair-plan").classList.contains("hidden"), true);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("untrusted-private"), false);
+  assert.equal(u.get("bc-repair-steps").open, true);
+});
+test("bridge repair: delayed inspect is single-shot and leaving drops the late plan", async () => {
+  const u = await conflictUi(), pending = deferred(); u.repair(() => pending.promise);
+  await u.click("repair-inspect"); await u.click("repair-inspect"); assert.equal(u.repairCalls().length, 1);
+  u.leavePage(); pending.resolve(reply(syntheticRepairPlan())); await u.flush();
+  assert.equal(u.get("tab-ext").classList.contains("bridge-config-open"), false); assert.equal(u.get("bc-repair-plan").classList.contains("hidden"), true);
+});
+test("bridge repair: partial commit rechecks once and never claims no configuration was changed", async () => {
+  const u = await conflictUi();
+  u.repair(call => reply(call.body.action === "inspect" ? syntheticRepairPlan() : { ok: false, code: "REPAIR_PARTIAL", committed: true, scope: "APP_METADATA", message: "private-partial-state" }, call.body.action === "inspect" ? 200 : 409));
+  await u.click("repair-inspect"); u.read(() => reply(saved()));
+  const reads = u.calls.filter(call => call.method === "GET").length;
+  await u.click("repair-apply"); await u.flush();
+  assert.equal(u.calls.filter(call => call.method === "GET").length, reads + 1);
+  assert.equal(u.get("bc-repair").classList.contains("hidden"), false); assert.equal(u.get("bc-repair-steps").open, true);
+  assert.match(u.get("bc-repair-status").textContent, /已写入.*映射未完成/);
+  assert.equal(u.get("bc-repair-status").textContent.includes("未执行"), false);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("private-partial-state"), false);
+  assert.equal(u.repairCalls().length, 2); assert.equal(u.configPosts().length, 0);
+});
+test("bridge repair: partial commit and a failed recheck preserve both partial-write warning and current diagnosis", async () => {
+  const u = await conflictUi();
+  u.repair(call => reply(call.body.action === "inspect" ? syntheticRepairPlan() : { ok: false, code: "REPAIR_PARTIAL" }, call.body.action === "inspect" ? 200 : 409));
+  await u.click("repair-inspect");
+  u.read(() => reply({ ok: false, code: "RUNTIME_CONFLICT", check: "APP_PROVIDER", message: "private-after-partial" }, 409));
+  const reads = u.calls.filter(call => call.method === "GET").length;
+  await u.click("repair-apply"); await u.flush();
+  assert.equal(u.calls.filter(call => call.method === "GET").length, reads + 1);
+  assert.equal(u.get("bc-issue").classList.contains("hidden"), false); assert.equal(u.get("bc-use").disabled, true);
+  assert.equal(u.get("bc-service-state").textContent, "未确认"); assert.match(u.get("bc-repair-status").textContent, /已写入.*映射未完成/);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("private-after-partial"), false);
+  assert.equal(u.repairCalls().length, 2);
+});
+
+test("bridge repair: lost apply response reports uncertainty without automatic retry or asserting no changes", async () => {
+  const u = await conflictUi();
+  u.repair(call => call.body.action === "inspect" ? reply(syntheticRepairPlan()) : Promise.reject(new Error("private transport error")));
+  await u.click("repair-inspect"); await u.click("repair-apply");
+  assert.match(u.get("bc-repair-status").textContent, /同步结果未确认.*重新检查/);
+  assert.equal(u.get("bc-repair-status").textContent.includes("未执行"), false);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("private transport error"), false);
+  assert.equal(u.get("bc-use").disabled, true); assert.equal(u.repairCalls().length, 2);
+});
+
+test("bridge repair: stale apply stays blocked and renders fixed steps without retrying or echoing server text", async () => {
+  const u = await conflictUi(); u.repair(call => reply(call.body.action === "inspect" ? syntheticRepairPlan() : { ok: false, code: "REPAIR_STALE", message: "untrusted-private-state" }, call.body.action === "inspect" ? 200 : 409));
+  await u.click("repair-inspect"); await u.click("repair-apply");
+  assert.equal(u.repairCalls().length, 2); assert.equal(u.get("bc-repair-plan").classList.contains("hidden"), true);
+  assert.equal(u.get("bc-service-state").textContent, "未确认"); assert.equal(u.get("bc-use").disabled, true);
+  assert.match(u.get("bc-repair-status").textContent, /方案已过期或状态已变更/); assert.equal(u.get("bridge-config-panel").textContent.includes("untrusted-private-state"), false);
 });
 
 test("bridge form: in-flight save is single-shot; leaving clears key and late success cannot reopen the panel", async () => {
@@ -726,7 +1035,7 @@ test("bridge models: empty or truncated lists retain manual entry, deduplicate I
     assert.ok(values.length <= 500);
     assert.equal(new Set(values).size, values.length);
     assert.ok(values.every((id) => typeof id === "string" && id && id.length <= 200 && !/[,\u0000-\u001f\u007f]/.test(id)));
-    if (!data.models.length) assert.match(u.get("bc-model-status").textContent, /清单为空.*手填/);
+    if (!data.models.length) assert.match(u.get("bc-model-status").textContent, /列表为空.*手填/);
     if (data.truncated || data.models.length > 500) assert.match(u.get("bc-model-status").textContent, /500.*手填/);
     if (data.models.length === 9) assert.deepEqual(values, ["duplicate", "also-valid"]);
     assert.equal(u.get("bc-model").value, "", "empty/truncated lists never auto-select a model");
@@ -744,21 +1053,21 @@ test("bridge models: saved summary distinguishes list connectivity from model in
     const u = ui(); let used = 0;
     await u.open({ useNew: async () => { used++; } }); fill(u);
     if (discover) { u.change(u.checkbox().id, true); await u.advance(650); }
-    assert.match(u.get("bc-save-note").textContent, /不调用远端模型.*不切换当前会话/);
-    if (discover) assert.match(u.get("bc-save-note").textContent, /读取清单已连接服务.*尚未验证模型推理/);
+    assert.match(u.get("bc-save-note").textContent, /保存不调用远端模型.*不切换当前会话/);
+    if (discover) assert.match(u.get("bc-save-note").textContent, /已读取模型列表.*未测试对话推理/);
     u.response(saved()); await u.submit();
     const status = u.get("bc-remote-state").textContent;
-    assert.match(status, /(?:尚未验证模型推理|模型推理尚未验证)/);
-    assert.equal(status.includes("读取清单已连接服务"), discover);
-    assert.equal(u.get("bc-local-state").textContent, "本地已准备好", "local lifecycle readiness is independent of upstream inference");
+    assert.match(status, /未测试对话推理/);
+    assert.equal(status.includes("已读取模型列表"), discover);
+    assert.equal(u.get("bc-local-state").textContent, "本地已就绪", "local lifecycle readiness is independent of upstream inference");
     assert.equal(u.get("bc-key").value, "");
     assert.equal(u.modelCalls().length, discover ? 1 : 0);
     assert.equal(u.configPosts().length, 1);
     assert.equal(used, 0);
-    assert.match(u.confirms[0], /模型推理.*尚未验证|尚未验证模型推理/);
-    if (discover) assert.match(u.confirms[0], /读取清单已连接服务/);
+    assert.match(u.confirms[0], /未测试对话推理/);
+    if (discover) assert.match(u.confirms[0], /已读取模型列表/);
     assert.equal(u.close(), true); await u.open({ useNew: async () => { used++; } });
-    assert.equal(u.get("bc-remote-state").textContent, "模型推理尚未验证", "a past list request is not a persisted service/inference health check");
+    assert.equal(u.get("bc-remote-state").textContent, "未测试对话推理", "a past list request is not a persisted service/inference health check");
     await u.advance(1000);
     assert.equal(u.modelCalls().length, discover ? 1 : 0);
     assert.equal(used, 0);
@@ -815,4 +1124,368 @@ test("bridge models: suggestion list supports arrow keys, Enter picks and Escape
   assert.equal(key("Escape"), true);
   assert.ok(list.classList.contains("hidden"));
   assert.equal(u.configPosts().length, 0);
+});
+
+test("bridge multiple models: add, default, edit, remove and save windows independently", async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.models(() => reply({ ok: true, models: [{ id: "large-model", context_window: 1048576 }, { id: "small-model", context_window: 128000 }, { id: "unknown-model" }], truncated: false }));
+  u.change(u.checkbox().id, true); await u.advance(650);
+  u.input("model", "large-model"); assert.equal(u.get("bc-ctx").value, "1048576");
+  await u.click("model-add");
+  assert.equal(u.get("bc-model").value, "");
+  u.input("model", "small-model"); assert.equal(u.get("bc-ctx").value, "128000");
+  await u.click("model-add");
+  u.input("model", "unknown-model"); assert.equal(u.get("bc-ctx").value, "200000");
+  await u.click("model-add");
+  assert.equal(u.get("bc-selected").children.length, 3);
+  await u.modelAction("model-default", "small-model");
+  await u.modelAction("model-edit", "large-model"); u.input("ctx", "512k");
+  await u.click("model-add");
+  assert.equal(u.get("bc-selected").children.length, 3, "editing an existing model does not duplicate it");
+  await u.modelAction("model-remove", "unknown-model");
+  assert.equal(u.get("bc-selected").children.length, 2);
+  u.response(saved({ model: "small-model", contextWindow: 128000, models: [{ id: "large-model", contextWindow: 512000 }, { id: "small-model", contextWindow: 128000 }] }));
+  await u.submit();
+  assert.deepEqual(u.configPosts()[0].body.models, [{ id: "large-model", contextWindow: 524288 }, { id: "small-model", contextWindow: 128000 }]);
+  assert.equal(u.configPosts()[0].body.model, "small-model");
+  assert.equal(u.modelCalls().length, 1, "selection and model editing never refetch");
+  assert.equal(u.get("bc-saved-models").children.length, 2);
+  await u.click("edit");
+  assert.equal(u.get("bc-selected").children.length, 2, "all saved models survive reopening editor");
+});
+
+test("bridge multiple models: adding keeps the loaded suggestions available while input stays focused", async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.models(() => reply({ ok: true, models: [{ id: "first-model", context_window: 1048576 }, { id: "second-model", context_window: 128000 }], truncated: false }));
+  u.change(u.checkbox().id, true); await u.advance(650);
+  const input = u.get("bc-model"), list = u.get("bc-model-list");
+  u.document.activeElement = input;
+  const key = (value) => { for (const fn of input.listeners.keydown || []) fn({ key: value, isComposing: false, preventDefault() {} }); };
+  u.input("model", "first-model"); key("ArrowDown"); key("Enter");
+  assert.equal(input.value, "first-model"); assert.equal(u.get("bc-ctx").value, "1048576");
+  await u.click("model-add");
+  assert.equal(input.value, ""); assert.equal(u.document.activeElement, input);
+  // 不用 modelList()：它会人为触发新的 focus，从而掩盖“输入框一直有焦点”的真实操作。
+  assert.equal(input.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(list.children.map((li) => li.dataset.value), ["first-model", "second-model"]);
+  key("ArrowDown"); key("ArrowDown"); key("Enter");
+  assert.equal(input.value, "second-model"); assert.equal(u.get("bc-ctx").value, "128000");
+  await u.click("model-add");
+  assert.equal(u.get("bc-selected").children.length, 2);
+  assert.equal(list.classList.contains("hidden"), false);
+  assert.equal(u.modelCalls().length, 1, "continuing to pick uses the same loaded list");
+});
+
+test("bridge multiple models: clicking a focused input reopens suggestions after a pick or Escape", async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.models(() => reply({ ok: true, models: [{ id: "first-model" }, { id: "second-model" }], truncated: false }));
+  u.change(u.checkbox().id, true); await u.advance(650);
+  const input = u.get("bc-model"), list = u.get("bc-model-list");
+  u.pickModel("first-model");
+  assert.equal(list.classList.contains("hidden"), true); assert.equal(u.document.activeElement, input);
+  for (const fn of input.listeners.click || []) fn({ target: input });
+  assert.equal(list.classList.contains("hidden"), false);
+  for (const fn of input.listeners.keydown || []) fn({ key: "Escape", preventDefault() {} });
+  assert.equal(list.classList.contains("hidden"), true);
+  for (const fn of input.listeners.click || []) fn({ target: input });
+  assert.equal(list.classList.contains("hidden"), false);
+  assert.equal(u.modelCalls().length, 1);
+});
+
+test("bridge multiple models: buttons retain an open list's focus until their click finishes", async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.models(() => reply({ ok: true, models: [{ id: "first-model" }, { id: "second-model" }], truncated: false }));
+  u.change(u.checkbox().id, true); await u.advance(650);
+  const input = u.get("bc-model");
+  u.document.activeElement = input; u.input("model", "");
+  for (const fn of input.listeners.focus || []) fn({});
+  assert.equal(u.pointerButton("bc-action-edit"), true, "closing an open in-flow list must not move the button mid-click");
+  assert.equal(u.pointerButton("bc-save"), true);
+  for (const fn of input.listeners.blur || []) fn({});
+  assert.equal(u.pointerButton("bc-action-edit"), false, "closed lists do not override unrelated button focus");
+  assert.equal(u.pointerButton("bc-model-add"), true, "adding preserves same-input continuation even with suggestions already closed");
+  u.document.activeElement = u.get("bc-ctx");
+  assert.equal(u.pointerButton("bc-save"), false);
+});
+
+test("bridge windows: exact model metadata fills late, no metadata falls back to200000, manual edit wins", async () => {
+  const u = ui(), pending = deferred(); await u.open(); fill(u);
+  u.input("model", "large-model"); assert.equal(u.get("bc-ctx").value, "200000");
+  u.models(() => pending.promise); u.change(u.checkbox().id, true); await u.advance(650);
+  pending.resolve(reply({ ok: true, models: [{ id: "large-model", context_window: 1048576 }, { id: "other" }, { id: "invalid", context_window: "1000000" }], truncated: false }));
+  await u.flush(); assert.equal(u.get("bc-ctx").value, "1048576");
+  u.input("ctx", "256k"); await u.click("models-retry"); await u.advance(0);
+  assert.equal(u.get("bc-ctx").value, "256k", "late/retried metadata must not overwrite user input");
+  u.input("model", "other"); assert.equal(u.get("bc-ctx").value, "200000");
+  u.input("model", "invalid"); assert.equal(u.get("bc-ctx").value, "200000");
+  u.input("model", "manual-unlisted"); assert.equal(u.get("bc-ctx").value, "200000");
+  u.pickModel("large-model"); assert.equal(u.get("bc-ctx").value, "1048576");
+  assert.equal(u.configPosts().length, 0);
+});
+
+for (const [field, value] of [["key", "replacement-synthetic-key"], ["endpoint", "https://api.example.com/private/chat/completions"]]) test(`bridge windows: reopening and changing only ${field} preserves every saved window and default`, async () => {
+  const models = [{ id: "synthetic-model", contextWindow: 512000 }, { id: "second", contextWindow: 128000 }];
+  const u = ui(saved({ models, contextWindow: 512000 })); await u.open();
+  for (let i = 0; i < 2; i++) {
+    await u.click("edit");
+    u.input(field, value);
+    assert.equal(u.get("bc-ctx").value, "512000");
+    u.response(saved({ models, contextWindow: 512000, endpoint: field === "endpoint" ? value : "https://api.example.com/v1" }));
+    await u.submit();
+    assert.deepEqual(u.configPosts()[i].body.models, models);
+    assert.equal(u.configPosts()[i].body.model, "synthetic-model");
+  }
+  assert.equal(u.modelCalls().length, 0, "credential/path edits do not require discovery to preserve saved windows");
+});
+
+test("bridge windows: reopened explicit windows survive delayed discovery while new models still use metadata", async () => {
+  const models = [{ id: "synthetic-model", contextWindow: 512000 }, { id: "second", contextWindow: 128000 }];
+  const u = ui(saved({ models, contextWindow: 512000 })), pending = deferred();
+  await u.open(); await u.click("edit");
+  u.models(() => pending.promise); u.change(u.checkbox().id, true); await u.advance(650);
+  pending.resolve(reply({ ok: true, models: [{ id: "synthetic-model", context_window: 1048576 }, { id: "second" }, { id: "new-model", context_window: 256000 }], truncated: false }));
+  await u.flush();
+  assert.equal(u.get("bc-ctx").value, "512000");
+  u.input("model", "new-model"); assert.equal(u.get("bc-ctx").value, "256000");
+  await u.click("model-add");
+  const expected = [...models, { id: "new-model", contextWindow: 256000 }];
+  u.response(saved({ models: expected, contextWindow: 512000 })); await u.submit();
+  assert.deepEqual(u.configPosts()[0].body.models, expected);
+  assert.equal(u.configPosts()[0].body.model, "synthetic-model");
+});
+
+for (const selection of ["suggestion", "typing"]) test(`bridge windows: ${selection} of an added manual model restores and preserves its own window`, async () => {
+  const u = ui(); await u.open(); fill(u);
+  u.models(() => reply({ ok: true, models: [{ id: "large-model", context_window: 1048576 }, { id: "small-model", context_window: 128000 }], truncated: false }));
+  u.change(u.checkbox().id, true); await u.advance(650);
+  u.input("model", "large-model"); u.input("ctx", "512k"); await u.click("model-add");
+  u.input("model", "small-model"); assert.equal(u.get("bc-ctx").value, "128000");
+  if (selection === "suggestion") u.pickModel("large-model");
+  else u.input("model", "large-model");
+  assert.equal(u.get("bc-model").value, "large-model");
+  assert.equal(u.get("bc-ctx").value, "524288");
+  await u.click("models-retry"); await u.advance(0);
+  assert.equal(u.get("bc-ctx").value, "524288", "selecting an existing model must retain its manual precedence");
+  const models = [{ id: "large-model", contextWindow: 524288 }];
+  u.response(saved({ model: "large-model", models, contextWindow: 524288 })); await u.submit();
+  assert.deepEqual(u.configPosts()[0].body.models, models);
+});
+
+test("bridge multiple models: remove default chooses a remaining model, clear-all requires another model", async () => {
+  const u = ui(saved({ models: [{ id: "synthetic-model", contextWindow: 1048576 }, { id: "second", contextWindow: 200000 }] }));
+  await u.open(); await u.click("edit");
+  await u.modelAction("model-remove", "synthetic-model");
+  assert.match(u.get("bc-selected").textContent, /second.*默认模型/);
+  await u.modelAction("model-remove", "second");
+  await u.submit();
+  assert.equal(u.configPosts().length, 0);
+  assert.equal(u.get("bc-model").getAttribute("aria-invalid"), "true");
+});
+
+const multiSaved = () => saved({ capabilities: { multiUpstream: true }, endpoint: "https://one.example.com/v1/chat/completions", model: "relay-2/shared",
+  models: [{ id: "relay/shared", contextWindow: 512000 }, { id: "relay-2/shared", contextWindow: 128000 }], contextWindow: 128000,
+  upstreams: [
+    { name: "relay", endpoint: "https://one.example.com/v1/chat/completions", hasKey: true, apiKey: "never-echo-primary-key", models: [{ id: "relay/shared", model: "shared" }] },
+    { name: "relay-2", endpoint: "https://two.example.com/v1/chat/completions", hasKey: true, apiKey: "never-echo-secondary-key", models: [{ id: "relay-2/shared", model: "shared" }] },
+  ] });
+const publicReply = (body) => saved({ capabilities: { multiUpstream: true }, endpoint: body.endpoint, model: body.model,
+  models: body.models, contextWindow: body.models.find(item => item.id === body.model).contextWindow,
+  upstreams: body.upstreams.map(({ name, endpoint, models }) => ({ name, endpoint, models, hasKey: true })) });
+const freshMulti = () => ({ ...fresh(), capabilities: { multiUpstream: true } });
+
+test("multi APIs: compact raw IDs and retained empty APIs are accepted without echoing keys", async () => {
+  const data = multiSaved();
+  data.models[0].id = "unique-model"; data.upstreams[0].models = [{ id: "unique-model" }];
+  data.upstreams.push({ name: "relay-3", endpoint: "https://three.example.com/v1/chat/completions", hasKey: true, models: [] });
+  const u = ui(data); await u.open();
+  assert.equal(u.get("bc-saved").classList.contains("hidden"), false);
+  await u.click("edit");
+  assert.equal(u.get("bc-model").value, "unique-model");
+  assert.equal(u.get("bc-key").value, "");
+  assert.equal(u.configPosts().length, 0);
+});
+
+test("multi APIs: incomplete transaction keeps the legacy resave path instead of inventing topology", async () => {
+  const data = multiSaved(); delete data.upstreams;
+  data.localError = "COMPONENT_DISABLED"; data.local = { state: "error", code: "COMPONENT_DISABLED" };
+  const u = ui(data); await u.open();
+  assert.equal(u.get("bc-saved").classList.contains("hidden"), false);
+  await u.click("edit");
+  assert.equal(u.get("bc-endpoint").value, data.endpoint);
+  assert.equal(u.get("bc-model").value, data.model);
+  assert.equal(u.configPosts().length, 0);
+});
+
+test("multi APIs: old component keeps single form and Add API explains update without unsupported fields", async () => {
+  const u = ui(); await u.open(); await u.click("api-add");
+  assert.match(u.get("bc-api-hint").textContent, /需先更新协议桥组件/);
+  assert.match(u.get("bc-notice").textContent, /单接口配置仍可使用/);
+  assert.equal(u.get("bc-api-list").children.length, 0);
+  fill(u); u.change(u.checkbox().id, true); await u.advance(650);
+  assert.equal("provider" in u.modelCalls()[0].body, false);
+  u.response(saved()); await u.submit();
+  assert.equal("upstreams" in u.configPosts()[0].body, false);
+});
+
+test("multi APIs: selected API shows only raw models/windows; global default and saved aliases survive editing", async () => {
+  const u = ui(multiSaved()); let used = 0; await u.open({ useNew: async () => { used++; } });
+  assert.equal(u.get("bc-saved-apis").children.length, 2);
+  await u.click("edit");
+  assert.equal(u.get("bc-api-list").children.length, 2);
+  assert.equal(u.get("bc-model").value, "shared"); assert.equal(u.get("bc-ctx").value, "512000");
+  assert.equal(u.get("bc-selected").children.length, 1);
+  assert.equal(u.get("bc-selected").textContent.includes("默认模型"), false, "default is on the other API");
+  assert.equal(u.get("bc-key").value, "");
+  await u.apiAction("api-select", "relay-2");
+  assert.equal(u.get("bc-endpoint").value, "https://two.example.com/v1/chat/completions");
+  assert.equal(u.get("bc-model").value, "shared"); assert.equal(u.get("bc-ctx").value, "128000");
+  assert.match(u.get("bc-selected").textContent, /默认模型/);
+  u.input("ctx", "256k"); await u.click("model-add");
+  await u.apiAction("api-select", "relay"); assert.equal(u.get("bc-ctx").value, "512000");
+  u.post(() => reply(publicReply(u.configPosts().at(-1).body))); await u.submit();
+  const body = u.configPosts()[0].body;
+  assert.deepEqual(body.models, [{ id: "relay/shared", contextWindow: 512000 }, { id: "relay-2/shared", contextWindow: 262144 }]);
+  assert.equal(body.model, "relay-2/shared"); assert.equal(body.apiKey, "");
+  assert.ok(body.upstreams.every(source => source.apiKey === ""));
+  assert.equal(used, 0); assert.equal(u.modelCalls().length, 0);
+  assert.equal(u.get("bridge-config-panel").textContent.includes("never-echo"), false);
+  assert.equal(u.htmlWrites.some(({ html }) => html.includes("never-echo")), false);
+});
+
+test("multi APIs: additive drafts aggregate duplicate raw IDs only at global Save, default/window stay per model", async () => {
+  const u = ui(freshMulti()); await u.open();
+  u.input("endpoint", "https://one.example.com/v1"); u.input("key", "typed-primary-key"); u.input("model", "shared"); u.input("ctx", "512k");
+  await u.click("model-add"); await u.click("api-add");
+  assert.equal(u.get("bc-api-title").textContent, "relay-2"); assert.equal(u.get("bc-endpoint").value, ""); assert.equal(u.get("bc-key").value, "");
+  assert.equal(u.get("bc-selected").children.length, 0); assert.equal(u.configPosts().length, 0);
+  u.input("endpoint", "https://two.example.com/v1"); u.input("key", "typed-secondary-key"); u.input("model", "shared"); u.input("ctx", "128k");
+  await u.click("model-add"); await u.modelAction("model-default", "shared");
+  assert.equal(u.get("bc-selected").children.length, 1, "editing never displays the aggregated list");
+  assert.equal(u.configPosts().length, 0);
+  u.post(() => reply(publicReply(u.configPosts().at(-1).body))); await u.submit();
+  assert.deepEqual(u.configPosts()[0].body, {
+    endpoint: "https://one.example.com/v1/chat/completions", apiKey: "", model: "relay-2/shared", consent: true,
+    models: [{ id: "relay/shared", contextWindow: 524288 }, { id: "relay-2/shared", contextWindow: 131072 }],
+    upstreams: [
+      { name: "relay", endpoint: "https://one.example.com/v1/chat/completions", apiKey: "typed-primary-key", models: [{ id: "relay/shared", model: "shared" }] },
+      { name: "relay-2", endpoint: "https://two.example.com/v1/chat/completions", apiKey: "typed-secondary-key", models: [{ id: "relay-2/shared", model: "shared" }] },
+    ],
+  });
+  assert.equal(u.get("bc-key").value, ""); await u.click("edit");
+  assert.equal(u.get("bc-key").value, ""); await u.apiAction("api-select", "relay-2"); assert.equal(u.get("bc-key").value, "");
+  assert.equal(u.get("bc-ctx").value, "131072");
+});
+
+test("multi APIs: API switching aborts discovery, drops late data and consent even when origins match", async () => {
+  const data = multiSaved(); data.upstreams[1].endpoint = "https://one.example.com/other/chat/completions";
+  const u = ui(data), pending = deferred(); await u.open(); await u.click("edit");
+  u.models(() => pending.promise); u.change(u.checkbox().id, true); await u.advance(650);
+  assert.deepEqual(u.modelCalls()[0].body, { endpoint: data.endpoint, consent: true, provider: "relay" });
+  await u.apiAction("api-select", "relay-2");
+  assert.equal(u.modelCalls()[0].signal.aborted, true); assert.equal(u.checkbox().checked, false); assert.equal(u.pendingTimers(), 0);
+  assert.equal(u.get("bc-key").value, "");
+  pending.resolve(reply({ ok: true, models: [{ id: "late-primary", context_window: 1048576 }], truncated: false })); await u.flush();
+  assert.deepEqual(u.modelList().children, []); assert.equal(u.get("bc-ctx").value, "128000");
+  await u.advance(1000); assert.equal(u.modelCalls().length, 1);
+  assert.match(u.get("bc-save-note").textContent, /保存不调用远端模型.*也不切换当前会话/);
+  u.models(() => reply({ ok: true, models: [{ id: "secondary-only" }], truncated: false }));
+  u.change(u.checkbox().id, true); await u.advance(650);
+  assert.equal(u.modelCalls().at(-1).body.provider, "relay-2");
+  assert.deepEqual(u.modelList().children.map(item => item.value), ["secondary-only"]);
+  u.input("endpoint", "https://one.example.com/third/chat/completions");
+  assert.equal(u.checkbox().checked, false, "multi-API source path changes revoke consent too");
+  await u.advance(1000); assert.equal(u.modelCalls().length, 2); assert.deepEqual(u.modelList().children, []);
+});
+
+test("multi APIs: new same-origin API cannot borrow a saved key; replacement keys and discovery stay isolated", async () => {
+  const u = ui(multiSaved()); await u.open(); await u.click("edit");
+  u.input("key", "primary-replacement-key"); await u.click("api-add");
+  assert.equal(u.get("bc-api-title").textContent, "relay-3"); assert.equal(u.get("bc-key").value, "");
+  u.input("endpoint", "https://one.example.com/v1"); u.change(u.checkbox().id, true); await u.advance(1000);
+  assert.equal(u.modelCalls().length, 0, "same origin alone cannot reuse another source's saved key");
+  u.input("key", "new-api-key"); await u.advance(650);
+  assert.equal(u.modelCalls()[0].body.provider, "relay-3"); assert.equal(u.modelCalls()[0].body.apiKey, "new-api-key");
+  await u.apiAction("api-select", "relay"); assert.equal(u.get("bc-key").value, "primary-replacement-key");
+  u.input("endpoint", "https://changed.example.com/v1");
+  assert.equal(u.get("bc-key").value, ""); assert.equal(u.checkbox().checked, false);
+  await u.apiAction("api-select", "relay-3"); assert.equal(u.get("bc-key").value, "new-api-key");
+  u.close(); await u.open(); await u.click("edit");
+  assert.equal(u.get("bc-key").value, ""); assert.equal(u.get("bc-api-list").children.length, 2, "unsaved source and all entered keys are gone");
+});
+
+test("multi APIs: remove is confirmed and staged, deleting first preserves remaining names/aliases/default", async () => {
+  const u = ui(multiSaved()); let used = 0; await u.open({ useNew: async () => { used++; } }); await u.click("edit");
+  u.consent(false); await u.apiAction("api-remove", "relay"); assert.equal(u.get("bc-api-list").children.length, 2);
+  u.consent(true); await u.apiAction("api-remove", "relay");
+  assert.equal(u.get("bc-api-list").children.length, 1); assert.equal(u.get("bc-api-title").textContent, "relay-2");
+  assert.equal(u.get("bc-ctx").value, "128000"); assert.equal(u.configPosts().length, 0); assert.equal(used, 0);
+  u.consent(false); await u.submit(); assert.equal(u.configPosts().length, 0, "global Save also needs explicit confirmation");
+  u.consent(true); u.post(() => reply(publicReply(u.configPosts().at(-1).body))); await u.submit();
+  const body = u.configPosts()[0].body;
+  assert.equal(body.endpoint, "https://two.example.com/v1/chat/completions");
+  assert.deepEqual(body.upstreams, [{ name: "relay-2", endpoint: body.endpoint, apiKey: "", models: [{ id: "relay-2/shared", model: "shared" }] }]);
+  assert.deepEqual(body.models, [{ id: "relay-2/shared", contextWindow: 128000 }]); assert.equal(body.model, "relay-2/shared"); assert.equal(used, 0);
+});
+
+test("multi APIs: removed names are not recycled in the same draft and saved IDs remain stable after adding duplicates", async () => {
+  const data = multiSaved(); data.model = "shared"; data.models[0].id = "shared"; data.upstreams[0].models[0].id = "shared";
+  const u = ui(data); await u.open(); await u.click("edit"); await u.apiAction("api-remove", "relay-2");
+  await u.click("api-add"); assert.equal(u.get("bc-api-title").textContent, "relay-3");
+  u.input("endpoint", "https://three.example.com/v1"); u.input("key", "third-key"); u.input("model", "shared"); await u.click("model-add");
+  u.post(() => reply(publicReply(u.configPosts().at(-1).body))); await u.submit();
+  assert.deepEqual(u.configPosts()[0].body.models.map(item => item.id), ["shared", "relay-3/shared"]);
+  assert.equal(u.configPosts()[0].body.model, "shared", "saved bare ID does not get renamed when a duplicate is added");
+});
+
+test("multi APIs: invalid source/key/nonempty model validation selects the affected API without posting", async () => {
+  const u = ui(multiSaved()); await u.open(); await u.click("edit"); await u.click("api-add");
+  await u.submit(); assert.equal(u.configPosts().length, 0); assert.equal(u.get("bc-endpoint").getAttribute("aria-invalid"), "true");
+  u.input("endpoint", "https://one.example.com/v1"); await u.submit();
+  assert.equal(u.get("bc-key").getAttribute("aria-invalid"), "true"); assert.equal(u.configPosts().length, 0);
+  u.input("key", "third-key"); await u.submit(); assert.equal(u.get("bc-model").getAttribute("aria-invalid"), "true");
+  u.input("model", "new-model"); await u.click("model-add");
+  await u.apiAction("api-select", "relay"); u.input("endpoint", "https://changed.example.com/v1");
+  await u.apiAction("api-select", "relay-2"); await u.submit();
+  assert.equal(u.get("bc-api-title").textContent, "relay"); assert.equal(u.get("bc-key").getAttribute("aria-invalid"), "true");
+  assert.equal(u.configPosts().length, 0);
+});
+
+test("multi APIs: max16 sources, max100 models globally, and overlong generated visible aliases fail before save", async () => {
+  const u = ui(freshMulti()); await u.open();
+  for (let n = 2; n <= 16; n++) await u.click("api-add");
+  assert.equal(u.get("bc-api-list").children.length, 16); assert.equal(u.get("bc-api-add").disabled, true);
+  await u.click("api-add"); assert.equal(u.get("bc-api-list").children.length, 16);
+  const large = multiSaved();
+  large.upstreams[0].models = Array.from({ length: 99 }, (_, n) => ({ id: "a-" + n, model: "a-" + n }));
+  large.models = [...large.upstreams[0].models.map(pair => ({ id: pair.id, contextWindow: 200000 })), large.models[1]];
+  const v = ui(large); await v.open(); await v.click("edit"); v.input("model", "extra"); await v.click("model-add");
+  assert.equal(v.get("bc-model").getAttribute("aria-invalid"), "true"); assert.equal(v.get("bc-selected").children.length, 99);
+  const w = ui(freshMulti()); await w.open(); w.input("endpoint", "https://one.example.com/v1"); w.input("key", "one-key");
+  w.input("model", "x".repeat(200)); await w.click("model-add"); await w.click("api-add");
+  w.input("endpoint", "https://two.example.com/v1"); w.input("key", "two-key"); w.input("model", "x".repeat(200)); await w.click("model-add");
+  await w.submit(); assert.equal(w.configPosts().length, 0); assert.equal(w.get("bc-api-error").classList.contains("hidden"), false);
+});
+
+test("multi APIs: discovering one source then switching keeps the list-connectivity disclosure on global Save", async () => {
+  const u = ui(multiSaved()); await u.open(); await u.click("edit");
+  u.change(u.checkbox().id, true); await u.advance(650);
+  await u.apiAction("api-select", "relay-2");
+  assert.equal(u.checkbox().checked, false);
+  assert.match(u.get("bc-save-note").textContent, /保存不调用远端模型.*已读取模型列表/);
+  u.post(() => reply(publicReply(u.configPosts().at(-1).body))); await u.submit();
+  assert.match(u.get("bc-remote-state").textContent, /已读取模型列表.*未测试对话推理/);
+  u.close(); await u.open();
+  assert.equal(u.get("bc-remote-state").textContent, "未测试对话推理", "list connectivity is editor-session metadata, not a stored health check");
+});
+
+test("multi APIs: closing during Save clears all replacement-key drafts and ignores late success", async () => {
+  const u = ui(multiSaved()), pending = deferred(); await u.open(); await u.click("edit");
+  u.input("key", "first-typed-key"); await u.apiAction("api-select", "relay-2"); u.input("key", "second-typed-key");
+  u.post(() => pending.promise); const saving = u.submit(); await Promise.resolve();
+  assert.equal(u.configPosts().length, 1); assert.equal(u.configPosts()[0].body.upstreams[0].apiKey, "first-typed-key");
+  u.leavePage(); assert.equal(u.get("bc-key").value, "");
+  pending.resolve(reply(publicReply(u.configPosts()[0].body))); await saving;
+  assert.equal(u.get("tab-ext").classList.contains("bridge-config-open"), false);
+  u.get("tab-ext").classList.remove("hidden"); await u.open(); await u.click("edit");
+  assert.equal(u.get("bc-key").value, ""); await u.apiAction("api-select", "relay-2"); assert.equal(u.get("bc-key").value, "");
 });

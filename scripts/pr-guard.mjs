@@ -5,11 +5,12 @@
 // 输出分三档：高（要维护者逐行看，检查标红）/ 中（顺带看一眼）/ 提示。它只是把该看的地方指出来，不能代替人审。
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { i18nFnProblem } from "../i18n/fnsafe.mjs";
 
 const [base, head] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const mdOut = process.argv.includes("--md") ? process.argv[process.argv.indexOf("--md") + 1] : "";
 if (!base || !head) { console.error("用法: node scripts/pr-guard.mjs <base> <head> [--md 报告文件]"); process.exit(2); }
-const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 256 << 20 });
+const git = (...a) => execFileSync("git", ["-c", "core.quotePath=false", ...a], { encoding: "utf8", maxBuffer: 256 << 20 });
 const mb = git("merge-base", base, head).trim();
 
 // ── 路径规则 ──────────────────────────────────────────────
@@ -20,9 +21,14 @@ const HIGH_PATHS = [
   [/^devkit\//, "工具包构建配方（CI 里带签名钥匙跑）"],
   [/^devkit-(pin\.json|sources\.txt)$/, "钉的工具包版本与下载源"],
   [/^android\/AndroidManifest\.xml$/, "安卓权限与组件声明"],
+  [/^android\/native\//, "原生 C 代码（预加载垫片 / seccomp / 终端宿主）"],
+  [/^android\/prebuilt\//, "随包预构建二进制与加载器"],
+  [/^android\/assets\/(bin|pre|scripts)\//, "随包脚本与命令入口（PATH 最前 / 安装器 / 桥接）"],
+  [/^gateway\/(boot|server)\.mjs$/, "网关引导与主入口路由"],
   [/(^|\/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|requirements[^/]*\.txt|Cargo\.(toml|lock)|go\.(mod|sum)|[^/]*\.lock(\.json)?)$/, "依赖清单"],
   [/^(gateway\/web\/(vendor|office|pdfjs|mdedit)\/|gateway\/web\/xterm[^/]*$|devkit\/vendor\/|third_party\/|claude-code\/)/, "第三方代码（应与上游发布逐字节一致）"],
   [/^gateway\/guard\//, "敏感操作再确认（安全兜底）"],
+  [/^i18n\/[^/]*\.mjs$/, "译文生成脚本（决定哪些译文能当代码进界面）"],
   [/(^|\/)[^/]*(sign|pgp|verify|token|auth|access|guard|secret|keystore|cert)[^/]*$/i, "签名 / 校验 / 令牌 / 权限相关"],
 ];
 const MED_PATHS = [
@@ -69,7 +75,8 @@ const files = new Map();     // path → { bin, mode }
   const parts = raw.split("\0");
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
-    if (p.startsWith(":")) { const [, , dst, , , st] = p.slice(1).split(/\s+/); files.set(parts[++i], { mode: dst, st, bin: false }); }
+    // raw 记录去掉冒号后是五段：源模式 目标模式 源 sha 目标 sha 状态（审查 v0.5.20 10-001：以前错位取到了 sha，模式规则全不生效）
+    if (p.startsWith(":")) { const [src, dst, , , st] = p.slice(1).split(/\s+/); files.set(parts[++i], { src, mode: dst, st: String(st || "")[0], bin: false }); }
     else if (/^(-|\d+)\t(-|\d+)\t/.test(p)) { const [a, b, f] = p.split("\t"); const name = f || parts[++i]; const x = files.get(name) || {}; x.bin = a === "-" && b === "-"; files.set(name, x); }
   }
 }
@@ -81,6 +88,35 @@ for (const [f, x] of files) {
   if (x.bin && x.st !== "D") add("high", f, 0, "二进制文件（看不了内容，要说明来源并能复现）");
   if (x.mode === "120000") add("high", f, 0, "符号链接");
   if (x.mode === "100755" && x.st === "A") add("med", f, 0, "新增可执行文件");
+  else if (x.mode === "100755" && x.src !== "100755" && x.st !== "D") add("med", f, 0, "改成了可执行");
+  else if (x.mode === "100755" && x.st === "M") add("med", f, 0, "改了可执行文件的内容");
+  // 删掉的文件 dst 模式是 000000：删符号链接、删可执行文件都不会落进上面几条
+}
+
+// 防御性还原 git diff 头里的 C 风格引号、尾随制表符分隔符与八进制转义（含空格/双引号/反斜杠或非 ASCII 路径）
+function unquoteDiffPath(rawPath) {
+  let p = String(rawPath || "").replace(/\r$/, "").replace(/\t$/, "");
+  if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) {
+    const bytes = [];
+    for (let i = 1; i < p.length - 1; i++) {
+      if (p[i] !== "\\") {
+        for (const b of Buffer.from(p[i], "utf8")) bytes.push(b);
+        continue;
+      }
+      const nx = p[++i];
+      if (nx >= "0" && nx <= "7") {
+        let oct = nx;
+        while (oct.length < 3 && i + 1 < p.length - 1 && p[i + 1] >= "0" && p[i + 1] <= "7") oct += p[++i];
+        bytes.push(parseInt(oct, 8) & 0xff);
+      } else {
+        const esc = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, "\\": 92, '"': 34 };
+        if (nx in esc) bytes.push(esc[nx]);
+        else for (const b of Buffer.from(nx || "", "utf8")) bytes.push(b);
+      }
+    }
+    p = Buffer.from(bytes).toString("utf8");
+  }
+  return p.replace(/^b\//, "");
 }
 
 // 逐行看新增的内容
@@ -88,12 +124,18 @@ const hosts = knownHosts(), newHosts = new Map();
 const diff = git("diff", "--no-renames", "-U0", "--no-color", mb, head);
 let cur = "", ln = 0;
 for (const l of diff.split("\n")) {
-  if (l.startsWith("+++ ")) { cur = l.slice(4).replace(/^b\//, ""); continue; }
+  if (l.startsWith("+++ ")) { cur = unquoteDiffPath(l.slice(4)); continue; }
   if (l.startsWith("@@")) { ln = Number((/\+(\d+)/.exec(l) || [])[1] || 0); continue; }
   if (!l.startsWith("+") || l.startsWith("+++")) continue;
   const s = l.slice(1), here = ln++;
-  if (/^gateway\/web\/lang-[\w-]+\.js$|^i18n\//.test(cur)) {   // 译文：只查不可见字符
+  if (/^gateway\/web\/lang-[\w-]+\.js$|^i18n\/[^/]*\.txt$/.test(cur)) {   // 译文：查不可见字符 + 当代码执行的那几行
     for (const r of RULES) if (r.any && r.re.test(s)) add(r.lv, cur, here, r.why);
+    // 译文里的代码会原样在界面里跑（拿得到网关令牌）：txt 的 @ 行、生成的 js 里不是字符串的值都要过 fnsafe 的白名单
+    let fn = null;
+    if (cur.endsWith(".txt")) { const m = /^\d+\t@(?!@)(.*)$/.exec(s); if (m) fn = m[1]; }
+    // 最后一条词条后面没有逗号，也算词条（PR #168 误报）
+    else { const m = /^ {2}"(?:[^"\\]|\\.)*": (.*?),?$/.exec(s); if (m && !/^"(?:[^"\\]|\\.)*"$/.test(m[1])) fn = m[1]; else if (!m && !/^(\/\/|window\.I18N_DICT|\};?$)/.test(s)) add("high", cur, here, "译文文件里不是词条的行"); }
+    if (fn != null) { const p = i18nFnProblem(fn); add(p ? "high" : "med", cur, here, p ? `译文里的代码不合规（${p}），会在界面里执行` : "译文里的代码（复数等），会在界面里执行"); }
     continue;
   }
   const test = /^gateway\/tests\//.test(cur);   // 测试里本来就会造假钥匙、假令牌：降一档

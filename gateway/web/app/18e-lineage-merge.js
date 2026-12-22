@@ -36,13 +36,16 @@
   }
   $("lin-pick-x").addEventListener("click", linPickEnd);
   $("lin-pick-ok").addEventListener("click", async () => {
-    const P = MG.pick; if (!P || !P.ids.length) return;
+    const ok = $("lin-pick-ok"), P = MG.pick;
+    if (!P || !P.ids.length || ok.disabled) return;
     if (P.mode === "merge") return mergeWizard(P.ids.slice());
+    ok.disabled = true;
     try {
       const r = await post("/api/lineage/extra", { child: P.child, add: P.ids });
       toast(t("已补记 {n} 个来源", { n: r.n || P.ids.length }));
-      linPickEnd(); loadLineage();
+      linPickEnd(); lineageDirty();
     } catch (e) { toast(e.message === "too_many" ? t("这个会话补记的来源已经满了（最多 {n} 个）", { n: 32 }) : e.message, true); }
+    finally { if (MG.pick) ok.disabled = !MG.pick.ids.length; }
   });
 
   // 卡片「更多…」：从这里分叉、补记来源、撤掉补错的来源
@@ -60,16 +63,19 @@
     const drops = LIN.g.edges.filter((e) => e.child === id && e.kind === "merge");
     if (drops.length) items.push("hr", ...drops.map((e) => ({ label: t("撤掉来源：{t}", { t: name(e.parent) }), icon: SM.trash, fn: async () => {
       if (!confirm(t("不再把「{a}」记成「{b}」的来源？会话本身不受影响。", { a: name(e.parent), b: (node && node.title || "").slice(0, 20) }))) return;
-      try { await post("/api/lineage/extra", { child: id, drop: e.parent }); toast(t("已撤掉")); loadLineage(); } catch (err) { toast(err.message, true); }
+      try { await post("/api/lineage/extra", { child: id, drop: e.parent }); toast(t("已撤掉")); lineageDirty(); } catch (err) { toast(err.message, true); }
     } })));
     return items;
   }
   async function linFork(id) {
+    if (linFork._busy) return;
+    linFork._busy = true;
     try {
       const r = await post("/api/session/" + encodeURIComponent(id) + "/fork", { latest: true });
       toast(t("已分叉：保留了前 {n} 轮，接着聊就行", { n: r.kept }));
       loadSessions(); openSession(r.id);
     } catch (e) { toast(e.message, true); }
+    finally { linFork._busy = false; }
   }
 
   // ── 向导 ──
@@ -134,12 +140,18 @@
     });
 
     // 材料：进第 2 步时一起取；挑的轮没变就不重取
+    // 取的时候选择还能改：回执只在选择没变时才收下，变了就按新选择再取一轮，不让旧材料贴上新选择的标签（#154-2）
+    const pickKey = (s) => s.how + "|" + (s.how === "excerpt" && s.picked ? [...s.picked].sort().join(",") : "");
     async function fetchAll() {
-      await Promise.all(src.map(async (s) => {
-        if (s.mat) return;
-        const u = s.how === "excerpt" && s.picked && s.picked.size ? "&uuids=" + [...s.picked].map(encodeURIComponent).join(",") : "";
-        s.mat = await api(`/api/lineage/material?id=${encodeURIComponent(s.id)}&how=${s.how}${u}`);
-      }));
+      for (let todo; (todo = src.filter((s) => !s.mat)).length;) {
+        if (todo.some((s) => s.how === "excerpt" && s.picked && !s.picked.size)) throw new Error(t("摘录至少勾一轮"));
+        await Promise.all(todo.map(async (s) => {
+          const k = pickKey(s);
+          const u = s.how === "excerpt" && s.picked && s.picked.size ? "&uuids=" + [...s.picked].map(encodeURIComponent).join(",") : "";
+          const m = await api(`/api/lineage/material?id=${encodeURIComponent(s.id)}&how=${s.how}${u}`);
+          if (pickKey(s) === k) s.mat = m;
+        }));
+      }
     }
 
     // 第 2 步：目标 + 放进哪个项目（养恩大于生恩：材料大半来自哪个项目就放哪，并列取最近活动的）
@@ -168,7 +180,7 @@
     // 第 3 步：拼出第一条消息，可以改；落款写在最后
     function compose() {
       const parts = src.map((s) => `## ${no(s)} · ${title(s.n)}\n\n${s.how === "compact" ? t("（压缩摘要）") : t("（摘录最近的对话）")}\n\n${s.mat.text}`);
-      const sig = "（汇合自 " + src.map(no).join("、") + "）";
+      const sig = "（汇合自 " + src.map(no).join("、") + "）"; /* i18n-ignore */
       return t("下面是从 {n} 个会话带过来的材料。先读完，再按最后的目标接着做；材料之间有矛盾的地方先指出来。", { n: src.length })
         + "\n\n" + parts.join("\n\n---\n\n") + "\n\n## " + t("目标") + "\n\n" + (W.goal.trim() || t("（没写目标：先概括这几份材料各自做到了哪一步，再问我接下来做什么）")) + "\n\n" + sig;
     }
@@ -201,6 +213,8 @@
       }
       if (b.hasAttribute("data-next")) {
         if (W.step === 1) {
+          // 摘录一轮都没勾：别往下走。不传 uuids 后端会默认取最后一轮，等于把用户取消的又带回去（#98 03-015）
+          if (src.some((s) => s.how === "excerpt" && s.picked && !s.picked.size)) return toast(t("摘录至少勾一轮"), true);
           b.disabled = true; b.textContent = t("取材料…");
           try { await fetchAll(); }
           catch (err) {
@@ -222,7 +236,7 @@
       if (b.hasAttribute("data-send")) {
         let text = getText().trim();
         if (!text) return toast(t("第一条消息是空的"), true);
-        if (!MERGE_TAIL.test(text)) text += "\n\n（汇合自 " + src.map(no).join("、") + "）";
+        if (!MERGE_TAIL.test(text)) text += "\n\n（汇合自 " + src.map(no).join("、") + "）"; /* i18n-ignore */
         const from = src.map((s) => ({ id: s.id, at: s.mat.at || null, how: s.how }));
         leave3();
         OV.close(o);
@@ -253,6 +267,8 @@
     for (const n of hits) {
       const f = document.createDocumentFragment();
       let i = 0;
+      // matchAll 会照抄正则当前的 lastIndex 当起点：上面最后一次 test 成功会把它留在中间，开头的档号就漏了（11-04 报告 三）
+      CH_REF.lastIndex = 0;
       for (const m of n.data.matchAll(CH_REF)) {
         f.append(n.data.slice(i, m.index));
         const a = document.createElement("span");
@@ -266,15 +282,18 @@
   }
   async function linGoRef(ref) {
     const s = ref.slice(0, 4), n = Number(ref.slice(5));
+    // 缓存的图可能是旧的（之后新开了会话、加了章）：标脏了就重取；没标脏但没对上，也重取一次再下结论（#154-4）
+    const miss = (g) => { const h = g.nodes.filter((x) => x.id.startsWith(s)); return !h.length || (h.length === 1 && n !== 1 && !(h[0].chapters || [])[n - 1]); };
     let g = LIN.g;
-    if (!g) {
+    if (!g || LIN.stale || miss(g)) {
       try { g = await api("/api/lineage"); } catch (e) { return toast(e.message, true); }
       if (g.building) return toast(t("脉络还在整理，稍后再点"));
-      LIN.g = g;
+      LIN.g = g; LIN.stale = false;
     }
     const hit = g.nodes.filter((x) => x.id.startsWith(s));
     if (!hit.length) return toast(t("没找到档号 {r} 对应的会话", { r: ref }), true);
     if (hit.length > 1) { openPage("lineage"); return toast(t("有 {n} 个会话的号都以 {s} 开头，在图上挑一个", { n: hit.length, s })); }
+    if (hit[0].trashed) return goneNotice(hit[0].id, true);   // 进了回收站：给恢复，别打开到 404 再误报「没找到这一章」（#173-6）
     const c = (hit[0].chapters || [])[n - 1];
     if (!c && n !== 1) return toast(t("{r}：没有这一章", { r: ref }), true);
     openSession(hit[0].id, null, n === 1 ? "start" : c.anchor || "");

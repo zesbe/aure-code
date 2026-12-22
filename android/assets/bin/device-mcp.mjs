@@ -9,19 +9,42 @@ import readline from "node:readline";
 
 // 私有目录里的文件套接字：别的应用抢不走（以前的抽象套接字 \0cc.codroid.priv 谁都能先绑 —— 审查 H2）
 const SOCKET = process.env.CCAPP_PRIV_SOCK || "/data/data/cc.codroid/files/.priv.sock";
+const MAX_RESP = 16 << 20;
 
 function app(req, timeoutMs = 20000) {
   return new Promise((resolve) => {
     const s = net.connect({ path: SOCKET }, () => s.write(JSON.stringify(req) + "\n"));
-    let buf = "";
-    const t = setTimeout(() => { s.destroy(); resolve({ ok: false, message: "timeout" }); }, timeoutMs);
-    s.on("data", (d) => (buf += d));
-    s.on("end", () => { clearTimeout(t); try { resolve(JSON.parse(buf)); } catch { resolve({ ok: false, message: buf.slice(0, 300) }); } });
-    s.on("error", (e) => { clearTimeout(t); resolve({ ok: false, message: "cccodroid app unreachable: " + e.message }); });
+    s.setEncoding("utf8");
+    let buf = "", bytes = 0, settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve(val);
+    };
+    const t = setTimeout(() => { s.destroy(); finish({ ok: false, message: "timeout" }); }, timeoutMs);
+    s.on("data", (d) => {
+      bytes += Buffer.byteLength(d);
+      if (bytes > MAX_RESP) {
+        s.destroy();
+        finish({ ok: false, message: "response too large" });
+        return;
+      }
+      buf += d;
+    });
+    s.on("end", () => {
+      if (settled) return;
+      try { finish(JSON.parse(buf)); } catch { finish({ ok: false, message: buf.slice(0, 300) }); }
+    });
+    s.on("error", (e) => finish({ ok: false, message: "cccodroid app unreachable: " + e.message }));
+    s.on("close", () => finish({ ok: false, message: "cccodroid app connection closed" }));
   });
 }
 
-const node = { type: "integer", description: "Element number from the latest screen_read" };
+const node = { type: "integer", description: "Element number from the latest screen (screen_read, or the screen returned by the previous action)" };
+// 动作做完等界面静下来、带回新屏幕（A11y.withScreen）
+const read = { type: "boolean", description: "Return the new screen after the action (default true). Set false only when you will not look at the result." };
+const AFTER = " Waits until the UI settles, then returns the new screen in the same format as screen_read; its numbers replace the old ones.";
 const TOOLS = {
   device_status: {
     description: "Battery, charging, network (wifi/cellular, VPN, metered), screen on, free storage, device model and Android version, whether cccodroid is in the foreground.",
@@ -79,25 +102,25 @@ const TOOLS = {
     annotations: { readOnlyHint: true },
   },
   screen_read: {
-    description: "Read the UI of the app currently on screen through the accessibility service: one line per element with [number], type, text, (description), #view-id, @centerX,centerY and flags (click, edit, scroll, checked…). Use the numbers with screen_tap / screen_type / screen_swipe. Numbers change after every screen_read. Prefer this over screenshot; take a screenshot when the layout or images matter.",
+    description: "Read the UI of the app currently on screen through the accessibility service: one line per element with [number], type, text, (description), #view-id, @centerX,centerY and flags (click, edit, password, scroll, checked…). Password fields are listed but never show their content or description. Use the numbers with screen_tap / screen_type / screen_swipe. Numbers change after every screen_read; screen_tap / screen_swipe / screen_type / screen_key also return the new screen, so you usually don't need to call this again after an action. Prefer this over screenshot; take a screenshot when the layout or images matter.",
     inputSchema: { type: "object", properties: { all: { type: "boolean", description: "Include layout-only elements too (default false)" } } },
     annotations: { readOnlyHint: true },
   },
   screen_tap: {
-    description: "Tap an element by number (falls back to its clickable parent), or tap screen coordinates. long=true for a long press.",
-    inputSchema: { type: "object", properties: { node, x: { type: "integer" }, y: { type: "integer" }, long: { type: "boolean" } } },
+    description: "Tap an element by number (falls back to its clickable parent), or tap screen coordinates. long=true for a long press." + AFTER,
+    inputSchema: { type: "object", properties: { node, x: { type: "integer" }, y: { type: "integer" }, long: { type: "boolean" }, read } },
   },
   screen_swipe: {
-    description: "Scroll a scrollable element (node + direction forward/backward), or swipe between two points (x1,y1 → x2,y2).",
-    inputSchema: { type: "object", properties: { node, direction: { type: "string", enum: ["forward", "backward"] }, x1: { type: "integer" }, y1: { type: "integer" }, x2: { type: "integer" }, y2: { type: "integer" }, duration_ms: { type: "integer" } } },
+    description: "Scroll a scrollable element (node + direction forward/backward), or swipe between two points (x1,y1 → x2,y2)." + AFTER,
+    inputSchema: { type: "object", properties: { node, direction: { type: "string", enum: ["forward", "backward"] }, x1: { type: "integer" }, y1: { type: "integer" }, x2: { type: "integer" }, y2: { type: "integer" }, duration_ms: { type: "integer" }, read } },
   },
   screen_type: {
-    description: "Set the text of an input field (node with the edit flag, or the focused field). append=true keeps existing text; submit=true presses enter afterwards.",
-    inputSchema: { type: "object", properties: { node, text: { type: "string" }, append: { type: "boolean" }, submit: { type: "boolean" } }, required: ["text"] },
+    description: "Set the text of an input field (node with the edit flag, or the focused field). append=true keeps existing text (not allowed on password fields); submit=true presses enter afterwards." + AFTER,
+    inputSchema: { type: "object", properties: { node, text: { type: "string" }, append: { type: "boolean" }, submit: { type: "boolean" }, read }, required: ["text"] },
   },
   screen_key: {
-    description: "System navigation: back, home, recents, notifications, quick_settings, lock_screen.",
-    inputSchema: { type: "object", properties: { key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings", "lock_screen"] } }, required: ["key"] },
+    description: "System navigation: back, home, recents, notifications, quick_settings, lock_screen." + AFTER,
+    inputSchema: { type: "object", properties: { key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings", "lock_screen"] }, read }, required: ["key"] },
   },
   screenshot: {
     description: "Take a screenshot of the current screen (JPEG, long side scaled to 1280 px). Returns the image and the saved file path. Coordinates for screen_tap are in full-resolution pixels (see size).",
@@ -118,12 +141,19 @@ async function listTools() {
 
 async function callTool(name, args) {
   if (!TOOLS[name]) return { isError: true, content: [{ type: "text", text: "unknown tool " + name }] };
-  // 读写剪贴板、打开要等用户在 cccodroid 里点头（应用那头最多等 60 秒）：这边先超时报错、那边随后点了允许，就成了「报错了却做了」
-  const ask = name === "clipboard_read" || name === "clipboard_write" || name === "open";
-  const r = await app({ op: "dev", tool: name, args: args || {} }, ask ? 70000 : name.startsWith("screen") || name === "screenshot" ? 30000 : 20000);
+  // 读写剪贴板、打开、每个会话第一次用屏幕工具都要等用户在 cccodroid 里点头（应用那头最多等 60 秒）：
+  // 这边先超时报错、那边随后点了允许，就成了「报错了却做了」。屏幕工具以前只给 30 秒，首次原生确认必然丢（#123-4）
+  const ask = name === "clipboard_read" || name === "clipboard_write" || name === "open" || name === "share_file" || name.startsWith("screen") || name === "screenshot";
+  const r = await app({ op: "dev", tool: name, args: args || {} }, ask ? 70000 : 20000);
+  if (!r.ok && typeof r.tree === "string") {
+    // 动作没做成（多半编号过期）也带着新屏幕回来：直接从里面重选，不用再 screen_read
+    const tree = r.tree; delete r.tree; delete r.ok;
+    const msg = r.message || "failed"; delete r.message;
+    return { isError: true, content: [{ type: "text", text: msg + "\nCurrent screen (numbers below are valid now):\n" + JSON.stringify(r) + "\n" + tree }] };
+  }
   if (!r.ok) return { isError: true, content: [{ type: "text", text: r.message || "failed" }] };
   delete r.ok;
-  if (name === "screen_read") {
+  if (typeof r.tree === "string") {
     const tree = r.tree || ""; delete r.tree;
     return { content: [{ type: "text", text: JSON.stringify(r) + "\n" + tree }] };
   }
@@ -136,10 +166,14 @@ async function callTool(name, args) {
 
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 const rl = readline.createInterface({ input: process.stdin });
+let inflight = 0, stdinClosed = false;
+const maybeExit = () => { if (stdinClosed && inflight === 0) process.exit(0); };
 rl.on("line", async (line) => {
   let m;
   try { m = JSON.parse(line); } catch { return; }
+  if (!m || typeof m !== "object" || Array.isArray(m)) return;
   if (m.id === undefined || m.id === null) return;            // 通知（initialized 等）不用回
+  inflight++;
   try {
     switch (m.method) {
       case "initialize":
@@ -156,6 +190,9 @@ rl.on("line", async (line) => {
     }
   } catch (e) {
     send({ id: m.id, error: { code: -32603, message: String(e && e.message || e) } });
+  } finally {
+    inflight--;
+    maybeExit();
   }
 });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => { stdinClosed = true; maybeExit(); });

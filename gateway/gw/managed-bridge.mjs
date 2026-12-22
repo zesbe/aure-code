@@ -5,11 +5,13 @@ import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { CFG, PREFIX, log, tz } from "./config.mjs";
 import { componentEnv as sharedComponentEnv } from "./component-env.mjs";
+import { sameFile as pathSame } from "./pathguard.mjs";
 
 const ID = "openai-bridge";
 const ENTRY = "lib/openai-bridge/component.cjs";
 const inFlight = new Map(), failures = new Map(), configuring = new Set();
 const SUCCESS_TTL = 20000, FAILURE_TTL = 60000, OUTPUT_LIMIT = 16384;
+const PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
 let retiring = null, ready = null, configurationEpoch = 0;
 
 function fail(stage = "binding") {
@@ -73,6 +75,10 @@ function registrationExists() {
   catch (error) { if (error.code === "ENOENT") return false; throw fail("retire-lock"); }
 }
 
+export function hasManagedBridgeRegistration() {
+  try { return registrationExists(); } catch { return false; }
+}
+
 const readRegistration = () => withRegistryFile((file) => jsonSnapshot(file));
 
 function inspectRegistration(file) {
@@ -132,7 +138,10 @@ async function withRegistryLock(fn) {
         // 唯一能用的 /system/bin/flock 一次没起来就直接报卸载失败
         const result = await tryRegistryLock(tools[i], fd, deadline - performance.now());
         if (!sameLock()) throw fail("retire-lock");
-        if (result === "locked") { acquired = true; return await fn(file); }
+        if (result === "locked") {
+          acquired = true;
+          return await fn(file, () => { if (!sameLock()) throw fail("retire-lock"); });
+        }
         // -n 返回竞争失败说明工具可用；锁定此候选重试，不能借另一程序绕开同一把锁。
         if (result === "busy") { tools.splice(0, tools.length, tools[i]); break; }
         if (result === "timeout") break;     // 预算已耗尽，统一交给下面报 retire-lock
@@ -152,14 +161,19 @@ async function withRegistryLock(fn) {
   }
 }
 
+// App 层修复只复用固定注册锁，不执行组件启动/停止，也不接受请求指定锁路径。
+export const withManagedBridgeRegistryLock = (fn) => withRegistryLock((file, recheck) => fn(recheck));
+
 function clearRegistration(file, expected, sameInstance) {
   try {
     const current = inspectRegistration(file);
     const sameFile = current.stamp === expected.stamp && current.identity === expected.identity;
     // 健康卸载可清除同一实例的重写注册；另一实例（即便合法）一律保留。
     const r = current.stored?.value;
+    // runtimeDir 按目录身份（dev:ino）比：同一目录的别名写法（/data/data 与 /data/user/0）不算「另一实例」（06-路径别名卸载走不通）
     const same = sameInstance && object(r) && Object.keys(r).length === 5 &&
-      ["schema", "id", "endpoint", "runtimeDir", "instanceId"].every((key) => r[key] === sameInstance[key]);
+      ["schema", "id", "endpoint", "instanceId"].every((key) => r[key] === sameInstance[key]) &&
+      typeof r.runtimeDir === "string" && pathSame(r.runtimeDir, sameInstance.runtimeDir);
     if (!sameFile && !same) {
       log("[comp] openai-bridge 卸载降级（stage=retire-registration-changed）");
       return false;
@@ -178,13 +192,17 @@ function endpointOf(value) {
   return m && Number(m[1]) >= 1024 && Number(m[1]) <= 65535 ? "http://127.0.0.1:" + m[1] : "";
 }
 
+function validRegistrationShape(r) {
+  const endpoint = endpointOf(r?.endpoint);
+  return object(r) && r.schema === 1 && r.id === ID && !!endpoint && r.endpoint === endpoint &&
+    typeof r.runtimeDir === "string" && path.isAbsolute(r.runtimeDir) && !r.runtimeDir.includes("\0") &&
+    path.resolve(r.runtimeDir) === r.runtimeDir && typeof r.instanceId === "string" && /^[0-9a-f]{32}$/.test(r.instanceId) &&
+    Object.keys(r).length === 5 && !Object.keys(r).some((k) => !["schema", "id", "endpoint", "runtimeDir", "instanceId"].includes(k));
+}
+
 function installedBinding(stored) {
   const r = stored.value;
-  const endpoint = endpointOf(r?.endpoint);
-  if (!object(r) || r.schema !== 1 || r.id !== ID || !endpoint || r.endpoint !== endpoint ||
-      typeof r.runtimeDir !== "string" || !path.isAbsolute(r.runtimeDir) || r.runtimeDir.includes("\0") ||
-      path.resolve(r.runtimeDir) !== r.runtimeDir || typeof r.instanceId !== "string" || !/^[0-9a-f]{32}$/.test(r.instanceId) ||
-      Object.keys(r).length !== 5 || Object.keys(r).some((k) => !["schema", "id", "endpoint", "runtimeDir", "instanceId"].includes(k))) throw fail();
+  if (!validRegistrationShape(r)) throw fail();
   const component = path.join(PREFIX, ENTRY);
   try {
     const record = jsonSnapshot(path.join(path.dirname(PREFIX), "components", ID + ".json"), 4 << 20);
@@ -387,6 +405,125 @@ export async function ensureManagedBridge(p, { signal } = {}) {
 }
 
 /**
+ * 网关启动后预热托管桥。
+ * 托管桥是应用的子进程，应用被升级（覆盖安装必然强停）或被系统清掉时，桥和看护会一起消失；
+ * 以前要等用户下一句消息才冷启动（实测约 9 秒），这段时间里设置页、状态检查看到的都是「未运行」。
+ * 这里在启动后异步拉起一次：调用方不必等，失败只当没预热。已停用（disabled）是用户明确停下的状态，不碰。
+ *
+ * 恢复预算和故障锁（recovery.attempts / recovery.failed）是看护在**同一个监督周期**里防崩溃循环用的；
+ * 网关就是一个新周期（应用升级、进程被杀都会换一个）。旧周期的锁不能让桥永久停用：看护锁停后
+ * start-bridge.sh 会拒绝一切启动（包括应用发起的 ensure），应用内只有「诊断」没有解除入口。
+ * 所以启动时把上一周期留下的故障锁改名留证、清掉旧预算，给新周期一次完整机会；本周期里再崩，
+ * 看护照常锁停，等下一次网关启动再清。
+ */
+function clearStaleRecoveryLock(runtimeDir) {
+  let fd;
+  try {
+    fd = fs.openSync(runtimeDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    for (const name of ["runtime-home", ".claude-code-router"]) {
+      const next = fs.openSync(`/proc/self/fd/${fd}/${name}`,
+        fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      fs.closeSync(fd);
+      fd = next;
+      if (fs.fstatSync(fd).uid !== process.getuid()) return false;
+    }
+    const state = `/proc/self/fd/${fd}`, lock = state + "/recovery.failed", attempts = state + "/recovery.attempts";
+    const oldFile = (file) => {
+      try {
+        const st = fs.lstatSync(file);
+        if (!st.isFile() || st.uid !== process.getuid() || st.mtimeMs >= PROCESS_STARTED_AT) throw fail();
+        return st;
+      } catch (error) { if (error.code === "ENOENT") return null; throw error; }
+    };
+    if (!oldFile(lock)) return true;
+    // 预算也必须来自旧周期。先留证预算，再移走故障锁；任一步失败就不启动。
+    const oldAttempts = oldFile(attempts), suffix = ".prev-" + Date.now() + "-" + crypto.randomBytes(4).toString("hex");
+    if (oldAttempts) fs.renameSync(attempts, attempts + suffix);
+    fs.renameSync(lock, lock + suffix);
+    return "recovered";
+  } catch (error) { return error.code === "ENOENT"; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+export async function warmManagedBridge() {
+  if (retiring || configuring.size) return false;
+  let stored;
+  try { stored = readRegistration(); } catch { return false; }
+  const endpoint = endpointOf(stored.value?.endpoint);
+  if (!endpoint) return false;
+  let r;
+  try { r = binding(endpoint); } catch { return false; }
+  if (!r) return false;
+  try { if (fs.lstatSync(path.join(r.runtimeDir, "disabled"))) return false; }
+  catch (error) { if (error.code !== "ENOENT") return false; }
+  // 提前发出的用户请求可能正因旧锁失败；等它收尾，避免旧失败在恢复后写回冷却缓存。
+  const epoch = configurationEpoch, key = epoch + ":" + r.key;
+  const pending = inFlight.get(key);
+  if (pending) {
+    try { await pending.promise; } catch {}
+    if (retiring || configuring.size || epoch !== configurationEpoch) return false;
+    try { if (binding(endpoint)?.key !== r.key) return false; } catch { return false; }
+    try { if (fs.lstatSync(path.join(r.runtimeDir, "disabled"))) return false; }
+    catch (error) { if (error.code !== "ENOENT") return false; }
+  }
+  const state = path.join(r.runtimeDir, "runtime-home/.claude-code-router");
+  const recovery = clearStaleRecoveryLock(r.runtimeDir);
+  if (!recovery) return false;
+  if (recovery === "recovered") { failures.delete(key); ready = null; }
+  // 清不掉（链接、权限不对、刚被本周期写下）就说明锁还在，不硬启。
+  try { if (fs.lstatSync(path.join(state, "recovery.failed"))) return false; }
+  catch (error) { if (error.code !== "ENOENT") return false; }
+  try { return await ensureManagedBridge({ custom: true, baseUrl: endpoint }); }
+  catch { return false; }
+}
+
+/**
+ * 新工具包切换时会替换 $PREFIX，导致运行中的看护（watchdog.sh）因临时找不到 component.cjs 而写下
+ * recovery.failed="component removed or disabled\n"，重装组件后若不清掉，界面会永久误报「本地桥已停用」。
+ * 仅在组件已重新安装且通过 installedBinding 校验、无 disabled 停用标记、且 recovery.failed 精确为该内容时
+ * 改名留证并清掉预算；其它崩溃故障锁和用户主动停用一律不动。
+ */
+export function clearComponentRemovedRecoveryLock() {
+  if (!PREFIX || retiring || configuring.size) return false;
+  let stored, r;
+  try {
+    stored = readRegistration();
+    const endpoint = endpointOf(stored.value?.endpoint);
+    if (!endpoint) return false;
+    r = binding(endpoint);
+    if (!r) return false;
+    try { if (fs.lstatSync(path.join(r.runtimeDir, "disabled"))) return false; }
+    catch (error) { if (error.code !== "ENOENT") return false; }
+  } catch { return false; }
+  let fd;
+  try {
+    fd = fs.openSync(r.runtimeDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    for (const name of ["runtime-home", ".claude-code-router"]) {
+      const next = fs.openSync(`/proc/self/fd/${fd}/${name}`,
+        fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      fs.closeSync(fd);
+      fd = next;
+      if (fs.fstatSync(fd).uid !== process.getuid()) return false;
+    }
+    const state = `/proc/self/fd/${fd}`, lock = state + "/recovery.failed", attempts = state + "/recovery.attempts";
+    const s = snapshot(lock, 128);
+    const st = fs.lstatSync(lock);
+    if (!st.isFile() || st.isSymbolicLink() || st.uid !== process.getuid()) return false;
+    if (s.data.toString("utf8") !== "component removed or disabled\n") return false;
+    const suffix = ".prev-" + Date.now() + "-" + crypto.randomBytes(4).toString("hex");
+    try {
+      const ast = fs.lstatSync(attempts);
+      if (ast.isFile() && !ast.isSymbolicLink() && ast.uid === process.getuid()) fs.renameSync(attempts, attempts + suffix);
+    } catch (error) { if (error.code !== "ENOENT") return false; }
+    fs.renameSync(lock, lock + suffix);
+    ready = null;
+    failures.clear();
+    return true;
+  } catch { return false; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/**
  * false = 非本组件/无可安全清除的注册；true = 已停用，或只清理固定残留注册并跳过脚本。
  * 固定 uninstall 或注册锁失败会拒绝（静态 code/stage），让组件管理器保包。
  */
@@ -408,6 +545,14 @@ export function retireManagedBridge(id) {
         const expected = inspectRegistration(file);
         try { return { r: installedBinding(expected.stored), original: expected }; }
         catch {
+          // 升级新工具包换掉 $PREFIX 后，component.cjs 已经不在，但用户私有运行目录与合法注册文件仍完好配对：
+          // 若此刻卸载降级把注册文件删掉、运行目录却留着，重装后组件会因「目录在而注册缺」永久报 RUNTIME_CONFLICT。
+          // 仅对这类合法注册 + 运行目录仍在 + 入口缺失的场景保留注册，重装即可无缝复接（坏注册/缺失目录仍按旧规则清理）。
+          const storedVal = expected.stored?.value;
+          if (validRegistrationShape(storedVal) && !fs.existsSync(path.join(PREFIX, ENTRY)) && fs.existsSync(storedVal.runtimeDir)) {
+            log("[comp] openai-bridge 组件文件已不在，保留运行实例与服务注册待重装后复接");
+            return { cleared: false };
+          }
           log("[comp] openai-bridge 卸载降级（stage=retire-binding）");
           return { cleared: clearRegistration(file, expected) };
         }
@@ -423,7 +568,13 @@ export function retireManagedBridge(id) {
       log("[comp] openai-bridge 卸载降级（stage=retire-binding）");
       return false;
     }
-    await launch(r, "uninstall").promise;
+    try { await launch(r, "uninstall").promise; }
+    catch (e) {
+      // 注册表指向的运行时目录已经不存在：旧实例不可能还在跑，launch 只会失败，不能再让它卡住组件卸载。
+      // 其它失败（安装器退出非 0）照旧保注册、报错让用户重试，不能把还在的实例悄悄丢下（0.6.9 审计 200-OB-06）
+      if (e.stage === "retire-lock" || fs.existsSync(r.runtimeDir)) throw e;
+      log(`[comp] openai-bridge 卸载降级（stage=${e.stage || "retire-launch"}，运行时目录已不在）`);
+    }
     // uninstall 自己也要拿注册锁，不能跨进程执行持锁；返回后重新拿锁校验身份。
     // 原实例已消失则无需拿锁；同实例残留可清，别的新实例绝不删，不访问 runtimeDir。
     try {

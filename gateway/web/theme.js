@@ -13,17 +13,18 @@
 // ─────────────────────────────────────────────────────────────────────
 
 // ── 原生桥口令（cccodroid 0.4.6 起）：壳的 CCApp 里有副作用的方法第一个参数要带口令，
-//    口令只经首页地址 ?k= 交给主框架（存 sessionStorage，刷新还在）。HTML 预览的 iframe 同样被注入了 CCApp，
-//    但和界面不同源，拿不到口令，调了也没用。这里把 CCApp 换成自动带口令的一层，其余代码照旧写 CCApp.xxx(…)。
+//    口令只经首页地址的 #k= 交给主框架（不进请求行，11-03 审查 M-3）（存 sessionStorage，刷新还在）。HTML 预览的 iframe 同样被注入了 CCApp，
+//    但和界面不同源，拿不到口令，需要口令的方法调了也没用；webFilePreview() 只是旧壳兼容空操作，不授予网关能力，
+//    也不能改变新壳的选择器路由。这里把 CCApp 换成自动带口令的一层，其余代码照旧写 CCApp.xxx(…)。
 //    放在 theme.js 开头，因为它是第一个碰 CCApp 的脚本。开发端 / 测试壳没有 keyed()，原样不动
 (function () {
   const raw = window.CCApp;
   if (!raw || typeof raw.keyed !== "function") return;
-  let k = (/[?&]k=([0-9a-f]{32})/.exec(location.search) || [])[1] || "";
+  let k = (/[#&]k=([0-9a-f]{32})/.exec(location.hash) || [])[1] || "";
   try { if (k) sessionStorage.setItem("cc.bk", k); else k = sessionStorage.getItem("cc.bk") || ""; } catch {}
   const PLAIN = ["hasPane", "paneCanBack", "whatsNew", "nightMode", "keyed", "wallColor"];
-  const KEYED = ["privShot", "openUrl", "paneOpen", "paneBounds", "paneGoBack", "paneClose", "openBrowser", "shareText", "copyText",
-    "pickDevkit", "uninstall", "unfreeze", "whatsNewSeen", "setBars", "skinPref", "accentPref", "langPref", "themePref", "saveAs", "previewNet", "skinPal"];
+  const KEYED = ["privShot", "deviceConsentTicket", "leaveDeviceConsentPage", "openUrl", "paneOpen", "paneBounds", "paneGoBack", "paneClose", "openBrowser", "openWebTool", "shareText", "copyText",
+    "pickDevkit", "webFile", "chatFile", "uninstall", "unfreeze", "ensureGateway", "whatsNewSeen", "setBars", "skinPref", "accentPref", "langPref", "themePref", "saveAs", "previewNet", "skinPal", "gcPal", "shareDone", "inputFocus"];
   const w = {};
   for (const m of PLAIN) if (typeof raw[m] === "function") w[m] = (...a) => raw[m](...a);
   for (const m of KEYED) if (typeof raw[m] === "function") w[m] = (...a) => raw[m](k, ...a);
@@ -62,6 +63,7 @@
     if (root.dataset.theme !== name) root.dataset.theme = name;
     if (root.dataset.skin !== skin) root.dataset.skin = skin;
     shisePaint(skin);
+    gcPaint(skin);
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.content = BAR[skin][name];
     applyAccent(skin, name);
@@ -74,8 +76,9 @@
     const s = document.getElementById("set-theme");
     if (s && s.value !== pref) s.value = pref;
     // 设置里的两组分段（外观 / 深浅）是 pref 的两半
-    document.querySelectorAll("#seg-skin [data-sk]").forEach((b) => b.classList.toggle("on", b.dataset.sk === skin));
-    document.querySelectorAll("#seg-mode [data-md]").forEach((b) => b.classList.toggle("on", b.dataset.md === mode));
+    // aria-pressed 和 .on 一起同步：读屏原本不知道分段按钮选了哪一个（0.6.9 审计 195-L.5）
+    document.querySelectorAll("#seg-skin [data-sk]").forEach((b) => { const on = b.dataset.sk === skin; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+    document.querySelectorAll("#seg-mode [data-md]").forEach((b) => { const on = b.dataset.md === mode; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
     return name;
   }
 
@@ -129,7 +132,7 @@
       // 构成首屏右侧那块斜切色块（--gc-wedge）原来写死成半透明红，自定颜色时漏了没跟着换；照原版的透明度从强调色派生
       const wedge = `rgba(${hex2rgb(acc).map((v) => Math.round(v * 255)).join(",")},${lum(BAR[skin][name]) > 0.4 ? .13 : .1})`;
       // 选择器带两个属性：压过各外观自己那段（同样两个属性），这段 style 插在 style.css 后面，同分时后者赢
-      css = `html[data-theme][data-skin]{--accent:${acc};--accent-btn:${acc};--accent-dim:${dim};--on-accent:${on};--active-bg:${soft};--gc-red:${acc};--gc-wedge:${wedge};--zy-blue:${acc}}`;
+      css = `html[data-theme][data-skin]{--accent:${acc};--accent-btn:${acc};--accent-dim:${dim};--on-accent:${on};--active-bg:${soft};--gc-red:${acc};--gc-wedge:${wedge};--zy-blue:${acc};--zy-on-blue:${on}}`;
     }
     // 外壳自己画的东西（加载动画、安装页、对话框）也跟着换：把浅色、深色底上实际用的颜色交过去，空串 = 用外观原色
     const a = app();
@@ -177,10 +180,10 @@
     const T = dark
       ? { bg: n(6), bg2: n(10), bg3: n(12), bg4: n(17), c5: n(22), fg: n(90), fg2: nv(80), fg3: nv(62), strong: n(98), line: nv(30), ov: nv(30), outline: nv(60),
           accent: p(80), onAccent: p(20), pc: pc(30), onPc: p(90), sc: s(30), onSc: s(90), dim: p(40),
-          ok: OK(80), warn: WARN(80), tool: TOOL(80), purple: PURP(80), err: ERR(80), errBg: ERR(25), errLine: ERR(35), errFg: ERR(90) }
+          ok: OK(80), warn: WARN(80), tool: TOOL(80), purple: PURP(80), err: ERR(80), errBg: ERR(25), errLine: ERR(35), errFg: ERR(90), errBtn: ERR(80), onErr: ERR(20), ctxWarn: WARN(80), ctxErr: ERR(80) }
       : { bg: n(98), bg2: n(96), bg3: n(94), bg4: n(92), c5: n(90), fg: n(10), fg2: nv(30), fg3: nv(50), strong: n(4), line: nv(88), ov: nv(80), outline: nv(50),
           accent: p(40), onAccent: "#ffffff", pc: pc(90), onPc: p(10), sc: s(90), onSc: s(10), dim: p(80),
-          ok: OK(40), warn: WARN(45), tool: TOOL(40), purple: PURP(40), err: ERR(40), errBg: ERR(92), errLine: ERR(80), errFg: ERR(25) };
+          ok: OK(40), warn: WARN(45), tool: TOOL(40), purple: PURP(40), err: ERR(40), errBg: ERR(92), errLine: ERR(80), errFg: ERR(25), errBtn: ERR(40), onErr: "#ffffff", ctxWarn: WARN(72), ctxErr: ERR(68) };
     T.tool2 = dark ? s(25) : s(95);   // 斜杠命令卡、系统消息：次要色的浅容器
     return T;
   }
@@ -190,12 +193,12 @@
       `--bg:${T.bg};--bg2:${T.bg2};--bg3:${T.bg3};--bg4:${T.bg4};--line:${T.line}`,
       `--fg:${T.fg};--fg2:${T.fg2};--fg3:${T.fg3};--strong:${T.strong}`,
       `--accent:${T.accent};--accent-btn:${T.accent};--accent-dim:${T.dim};--on-accent:${T.onAccent};--active-bg:${T.sc}`,
-      `--ok:${T.ok};--err:${T.err};--warn:${T.warn};--tool:${T.tool};--purple:${T.purple};--ctx-warn:${T.warn};--ctx-err:${T.err}`,
+      `--ok:${T.ok};--err:${T.err};--warn:${T.warn};--tool:${T.tool};--purple:${T.purple};--ctx-warn:${T.ctxWarn};--ctx-err:${T.ctxErr}`,
       `--bar-bg:${T.bg};--bar-bg2:${T.bg};--veil:${rgba(T.bg, 0.88)}`,
       `--code-bg:${T.bg3};--think-bg:${T.bg2};--more-bg:${T.bg3};--more-line:${T.ov}`,
       `--user-bg:${T.pc};--user-line:${T.pc};--sys-bg:${T.tool2};--sys-line:${T.tool2}`,
       `--tool-bg:${T.bg2};--tool-line:${T.bg2};--tool-sep:${T.bg4};--cmd-bg:${T.tool2}`,
-      `--err-bg:${T.errBg};--err-line:${T.errLine};--err-fg:${T.errFg}`,
+      `--err-bg:${T.errBg};--err-line:${T.errLine};--err-fg:${T.errFg};--err-btn:${T.errBtn};--on-err:${T.onErr}`,
       `--panel:${T.bg2};--input-bg:${T.bg4};--radius:16px`,
       // M3 角色原名，结构覆盖里直接用
       `--ss-pc:${T.pc};--ss-on-pc:${T.onPc};--ss-sc:${T.sc};--ss-on-sc:${T.onSc};--ss-c5:${T.c5};--ss-outline:${T.outline};--ss-ov:${T.ov}`,
@@ -209,6 +212,44 @@
     try { w = localStorage.getItem(WALL) || ""; } catch {}
     return /^#[0-9a-f]{6}$/.test(w) ? w : "";
   }
+  // ── 构成浅色的纸色（群友反馈「看着偏黄，能不能调」）：ccapp-ui.json 的 gcPaper，0 偏白 … 50 现在的样子 … 100 原版牛皮纸 ──
+  //   每个底色 / 线色 / 浅字色两头各有一个端点：白端 = 同亮度的中性灰（越亮的往白提得越多），黄端 = 现在的颜色离白端再走同样一段；
+  //   中间按 RGB 线性插。只动浅色，深色不变；状态栏和外壳的颜色经 CCApp.gcPal 跟着换
+  const GC_BASE = { "--bg": "#f3eee3", "--bg2": "#faf7ef", "--bg3": "#e9e2d2", "--bg4": "#ddd4c0", "--line": "#cdc2aa", "--fg2": "#4f483d", "--fg3": "#6b6255",
+    "--code-bg": "#e9e2d2", "--think-bg": "#eee8db", "--more-bg": "#e9e2d2", "--more-line": "#cdc2aa", "--user-bg": "#faf7ef", "--tool-bg": "#faf7ef",
+    "--tool-sep": "#e9e2d2", "--cmd-bg": "#eeeadf", "--panel": "#faf7ef", "--input-bg": "#faf7ef", "--on-accent": "#faf7ef" };
+  let gcPrev = null;   // 设置里拖滑块时的临时值（松手才存）
+  function gcPaperPref() {
+    if (gcPrev != null) return gcPrev;
+    try { const v = (JSON.parse(localStorage.getItem("cc.ui")) || {}).gcPaper; return Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : 50; } catch { return 50; }
+  }
+  function gcTone(hex, v) {
+    const c = hex2rgb(hex), y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    const w = c.map(() => y + (1 - y) * 0.6 * Math.max(0, Math.min(1, (y - 0.6) / 0.3)));   // 越亮往白提得越多，深色字不提
+    const k = c.map((x, i) => Math.max(0, Math.min(1, 2 * x - w[i])));
+    const t = v / 50, out = c.map((x, i) => (t <= 1 ? w[i] + (x - w[i]) * t : x + (k[i] - x) * (t - 1)));
+    return "#" + out.map((x) => Math.round(x * 255).toString(16).padStart(2, "0")).join("");
+  }
+  function gcPaint(skin) {
+    let el = document.getElementById("gc-paper");
+    const v = skin === "goucheng" ? gcPaperPref() : 50;
+    const col = (h) => (v === 50 ? h : gcTone(h, v));
+    BAR.goucheng.light = col(GC_BASE["--bg"]);
+    let css = "";
+    if (v !== 50) {
+      const bg = hex2rgb(BAR.goucheng.light).map((x) => Math.round(x * 255)).join(",");
+      css = `html[data-skin="goucheng"][data-theme="light"]{${Object.entries(GC_BASE).map(([k, h]) => `${k}:${col(h)}`).join(";")};--bar-bg:${BAR.goucheng.light};--bar-bg2:${BAR.goucheng.light};--veil:rgba(${bg},.9)}`;
+    }
+    const a = app();
+    // 外壳的 8 键：bg card field line fg dim hint accent（见 BrowserPane.pal）；空串 = 用原色
+    if (skin === "goucheng" && a && typeof a.gcPal === "function") {
+      try { a.gcPal(v === 50 ? "" : [col("#f3eee3"), col("#faf7ef"), col("#e9e2d2"), col("#cdc2aa"), "#1a1a1a", col("#4f483d"), col("#6b6255"), "#c8211b"].join(",")); } catch {}
+    }
+    if (!el) { if (!css) return; el = document.createElement("style"); el.id = "gc-paper"; document.head.appendChild(el); }
+    if (el.textContent !== css) el.textContent = css;
+  }
+  /** 设置里拖动时预览（null = 回到存着的值） */
+  function gcPreview(v) { gcPrev = v == null ? null : Math.max(0, Math.min(100, Math.round(v))); apply(); }
   const SS = { seed: "", light: null, dark: null };
   /** 拾色：按种子色写变量表、改状态栏底色、把 8 种颜色交给外壳；别的外观清掉那段 style */
   function shisePaint(skin) {
@@ -297,7 +338,7 @@
     const SEG = { uifont: ["#seg-uifont", "uf"], readfont: ["#seg-readfont", "rf"], fs: ["#seg-fs", "fs"] };
     for (const k in SEG) {
       const [sel, d] = SEG[k], v = typePref[k].startsWith("u:") ? "pick" : typePref[k];
-      document.querySelectorAll(`${sel} [data-${d}]`).forEach((b) => b.classList.toggle("on", b.dataset[d] === v));
+      document.querySelectorAll(`${sel} [data-${d}]`).forEach((b) => { const on = b.dataset[d] === v; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
     }
   }
   function setType(k, v) {
@@ -326,7 +367,7 @@
   document.addEventListener("DOMContentLoaded", applyType);
   applyType();
 
-  window.Theme = { pref, set, system, wall, wallSeed, apply, accentFor, get skin() { return skinOf(pref); }, setType, type: typePref, setFonts, fontOf, fam, get fonts() { return ufonts.slice(); }, get current() { return document.documentElement.dataset.theme; } };
+  window.Theme = { pref, set, system, wall, wallSeed, apply, accentFor, gcPreview, gcPaperPref, get skin() { return skinOf(pref); }, setType, type: typePref, setFonts, fontOf, fam, get fonts() { return ufonts.slice(); }, get current() { return document.documentElement.dataset.theme; } };
   apply();
 })();
 

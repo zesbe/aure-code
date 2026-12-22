@@ -20,11 +20,16 @@ import android.util.Log;
 public class Events extends BroadcastReceiver {
     static final String ACTION_INSTALLED = "cc.codroid.INSTALLED";
     static final String ACTION_PAIR = "cc.codroid.PAIR";
+    static final String ACTION_WEBTOOL = "cc.codroid.WEBTOOL_FOREGROUND";
     static final String KEY_CODE = "code";
 
     @Override public void onReceive(Context c, Intent i) {
         Tr.init(c);
         String a = i.getAction();
+        if (ACTION_WEBTOOL.equals(a)) {
+            MainActivity.webToolHeartbeat(i.getBooleanExtra("on", false));
+            return;
+        }
         if (Notify.ACTION_DENY.equals(a)) {
             // 通知里点「拒绝」：网络请求不能在主线程，挂住广播直到转给网关
             PendingResult pr = goAsync();
@@ -50,17 +55,24 @@ public class Events extends BroadcastReceiver {
             if (confirm == null) return;
             confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             // 界面在前台就直接弹；在后台时安卓 10+ 不让后台弹界面，改发通知让用户点
-            if (MainActivity.visible) { try { c.startActivity(confirm); return; } catch (Exception ignored) {} }
+            if (MainActivity.appForeground()) { try { c.startActivity(confirm); return; } catch (Exception ignored) {} }
+            Updater.ensureChannel(c);   // 新进程里 Updater 可能从没构造过，渠道不在时安卓 8+ 会丢掉这条通知（200-13-09）
             PendingIntent pi = PendingIntent.getActivity(c, 40, confirm, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             c.getSystemService(NotificationManager.class).notify(40, new Notification.Builder(c, Updater.CH)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("shizuku".equals(what) ? Tr.t("安装 Shizuku") : Tr.t("安装 cccodroid 新版本"))
+                .setContentTitle("shizuku".equals(what) ? Tr.t("安装 Shizuku") : "file".equals(what) ? Tr.t("安装应用") : Tr.t("安装 cccodroid 新版本"))
                 .setContentText(Tr.t("点此确认安装"))
                 .setContentIntent(pi).setAutoCancel(true).build());
             return;
         }
         boolean ok = st == PackageInstaller.STATUS_SUCCESS;
         String why = st == PackageInstaller.STATUS_FAILURE_ABORTED ? Tr.t("取消了") : msg;
+        if ("file".equals(what)) {
+            // 查看器里装的别的应用：系统确认页点完就关了，成没成给一句；用户自己点了取消就不吵
+            if (st != PackageInstaller.STATUS_FAILURE_ABORTED)
+                android.widget.Toast.makeText(c, ok ? Tr.t("已安装") : Tr.t("安装失败：") + why, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
         if ("shizuku".equals(what)) ShizukuSetup.get(c).onInstalled(ok, why);
         else Updater.get(c).onInstallResult(what, ok, why);
     }

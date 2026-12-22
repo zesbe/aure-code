@@ -1,26 +1,26 @@
 {
- "tag": "devkit-2026.10.28",
- "base": "https://github.com/greyoak111/cccodroid/releases/download/devkit-2026.10.28/",
+ "tag": "devkit-2026.11.21.2",
+ "base": "https://github.com/greyoak111/cccodroid/releases/download/devkit-2026.11.21.2/",
  "target": "cc.codroid",
  "compat": 1,
  "gz": {
   "file": "devkit-cc.codroid.tar.gz",
-  "sha256": "3768afcf79a7cfb3b8db27d9d1d2951aaaade4caa79d5a1179cf495ebd14c67d",
-  "bytes": 687011283
+  "sha256": "2bb52baec3174d2565aa645f3a56286733899317bc22b609772f149c5a00a86a",
+  "bytes": 705116909
  },
  "tar": {
   "file": "devkit-cc.codroid.tar",
-  "sha256": "243b4012f91d30f618e4f4d2c3f8021b924d5f298d31dd2e7e333973106e86cb",
-  "bytes": 1897737728
+  "sha256": "027c2aa1d7edfa00bda62da7181edf8fcdc1b8fae96d541a4503dcfd863123e8",
+  "bytes": 1956731904
  },
  "lock": {
   "file": "devkit.lock.json",
-  "sha256": "59fdc65aa72f3376eadf2314d24d6ff81580a1786169b2fba569c414f77bed6b",
-  "bytes": 113080
+  "sha256": "999d3bc7da77cc818192f078097738e31a1e9192303a72c0cd31ac328feb5423",
+  "bytes": 138322
  },
  "modules": {
   "file": "modules.json",
-  "sha256": "5a0521833f73bd7b8e5fa423ce4f7d96180afbacff9fa9710313bd87fcc64fcd",
-  "bytes": 72726
+  "sha256": "da6f96cfa2bbdad8ba332efcac8a7c1b0e78cf553b3950697216a8977827885f",
+  "bytes": 101387
  }
 }

@@ -10,8 +10,10 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { CFG, LIVE, PREFIX, log } from "./config.mjs";
-import { NEXT, readBody, sendJson } from "./http.mjs";
+import { NEXT, fetchBufCapped, readJsonObj, sendJson } from "./http.mjs";
 import { privCall } from "./usage.mjs";
+import { SETTINGS } from "./settings-store.mjs";
+import { saveState, writeAtomic } from "./statefile.mjs";
 
 const SOURCES = (process.env.CCAPP_NOTICES_URL ? [process.env.CCAPP_NOTICES_URL] : [])
   .concat(["https://cccodroid.net/notices.json", "https://raw.githubusercontent.com/greyoak111/cccodroid/main/notices/notices.json"]);
@@ -19,11 +21,25 @@ const SOURCES = (process.env.CCAPP_NOTICES_URL ? [process.env.CCAPP_NOTICES_URL]
 export const PUBKEY = crypto.createPublicKey(!LIVE && process.env.CCAPP_TEST_PUBKEY ? process.env.CCAPP_TEST_PUBKEY :
   "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA4u1V3UuRVZgXwqXXQaQIBaefPf2PCGqKqvsna9Pgzzs=\n-----END PUBLIC KEY-----\n");
 const EVERY = 3 * 3600e3;
+/** 读回验过签才存的那份：正文原样字节 + 旁边的 .sig；签名对不上、缺 .sig（旧版存的）都当没有，等下次联网重取 */
+export function loadSigned(file) {
+  try {
+    const body = fs.readFileSync(file), sig = fs.readFileSync(file + ".sig", "utf8").trim();
+    if (!crypto.verify(null, body, PUBKEY, Buffer.from(sig, "base64"))) { log(`[signed] ${path.basename(file)} 签名对不上，不认`); return null; }
+    return JSON.parse(body.toString("utf8"));
+  } catch { return null; }
+}
+/** 存正文原样字节（不重新序列化，签名才对得上）和签名；先写 .sig 再换正文，换到一半也只是验不过、当没有 */
+export function saveSigned(file, body, sig) {
+  if (!writeAtomic(file + ".sig", sig)) return false;
+  return writeAtomic(file, body);
+}
 const CACHE = path.join(CFG.home, ".cache", "cccodroid", "notices.json");
 const SEEN = path.join(CFG.home, ".config", "cccodroid", "notices-seen.json");
 
 let data = null, fetchedAt = 0, lastError = "", appVer = "", busy = null;
-try { data = JSON.parse(fs.readFileSync(CACHE, "utf8")); } catch {}
+// 磁盘上那份连同签名一起存（CACHE.sig），读回来再验一遍：同 uid 的程序能写这个文件，没签名的不认（审查 11-05 安全 1）
+data = loadSigned(CACHE);
 
 const readSeen = () => { try { return new Set(JSON.parse(fs.readFileSync(SEEN, "utf8")).dismissed || []); } catch { return new Set(); } };
 
@@ -32,18 +48,20 @@ const num = (v) => String(v || "").split("-")[0].split(".").map((x) => +x || 0);
 function cmpVer(a, b) { const x = num(a), y = num(b); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; }
 
 async function fetchOne(url) {
-  const get = async (u) => { const r = await fetch(u, { signal: AbortSignal.timeout(20000), headers: { "cache-control": "no-cache" } }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return Buffer.from(await r.arrayBuffer()); };
-  const body = await get(url), sig = (await get(url + ".sig")).toString("utf8").trim();
+  const get = async (u, max) => { const r = await fetch(u, { signal: AbortSignal.timeout(20000), headers: { "cache-control": "no-cache" } }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return fetchBufCapped(r, max); };
+  const body = await get(url, 2 << 20), sig = (await get(url + ".sig", 16 << 10)).toString("utf8").trim();
   if (!crypto.verify(null, body, PUBKEY, Buffer.from(sig, "base64"))) throw new Error("签名对不上");
   const j = JSON.parse(body.toString("utf8"));
   if (!Array.isArray(j.notices)) throw new Error("格式不对");
-  return j;
+  return { j, body, sig };
 }
 
 export async function refreshNotices(force = false) {
+  if (SETTINGS.remoteNotices === false) return;
   if (busy) return busy;
   if (!force && Date.now() - fetchedAt < EVERY) return;
   busy = (async () => {
+    if (!appVer && process.env.CCAPP_APP_VERSION) appVer = String(process.env.CCAPP_APP_VERSION).trim();
     if (PREFIX && !appVer) {
       const st = await privCall({ op: "upd_status" }, 5000).catch(() => ({}));
       appVer = st?.items?.find?.((i) => i.id === "app")?.current || "";
@@ -51,12 +69,11 @@ export async function refreshNotices(force = false) {
     const errs = [];
     for (const u of SOURCES) {
       try {
-        const j = await fetchOne(u);
+        const { j, body, sig } = await fetchOne(u);
         // 两个来源可能一新一旧（官网每半小时同步）：只往新的换
         if (!data || !(String(j.updated || "") < String(data.updated || ""))) {
           data = j;
-          fs.mkdirSync(path.dirname(CACHE), { recursive: true });
-          fs.writeFileSync(CACHE, JSON.stringify(j));
+          saveSigned(CACHE, body, sig);
         }
         fetchedAt = Date.now(); lastError = "";
         return;
@@ -72,7 +89,9 @@ export async function refreshNotices(force = false) {
 const pick = (o, lang) => (o && typeof o === "object" ? o[lang] || o.zh || o.en || "" : String(o || ""));
 
 function active(lang) {
-  const today = new Date().toISOString().slice(0, 10);
+  // 用本机时区的日期：toISOString() 是 UTC，东八区在 0–8 点会把当天的通知判成还没到
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   return (data?.notices || []).filter((n) => n && n.id
     && (!n.from || n.from <= today) && (!n.until || n.until >= today)
     && (!n.minVer || !appVer || cmpVer(appVer, n.minVer) >= 0)
@@ -92,21 +111,28 @@ if (LIVE) setInterval(() => refreshNotices().catch(() => {}), EVERY).unref?.();
 // POST /api/notices/dismiss {id}：知道了
 export async function routeNotices(req, res, u, p) {
   if (p === "/api/notices" && req.method === "GET") {
+    if (SETTINGS.remoteNotices === false) {
+      return sendJson(res, 200, { ok: true, items: [], disabled: true, error: "", at: fetchedAt, fetching: false, cached: !!data });
+    }
     await Promise.race([refreshNotices().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]);
     const lang = (u.searchParams.get("lang") || "zh").startsWith("zh") ? "zh" : "en";
     const seen = readSeen(), all = active(lang);
     const items = u.searchParams.get("all") === "1" ? all.map((n) => ({ ...n, seen: seen.has(n.id) })) : all.filter((n) => !seen.has(n.id));
-    return sendJson(res, 200, { ok: true, items, error: lastError, at: fetchedAt });
+    // fetching：还在取（前端 8 秒等不到时能看到「正在取」而不是当成没有通知）；
+    // cached：手上有验过签的旧数据。error 非空就是这次没取到（0.6.9 审计 195-R.8）
+    return sendJson(res, 200, { ok: true, items, error: lastError, at: fetchedAt, fetching: !!busy, cached: !!data });
   }
   if (p === "/api/notices/dismiss" && req.method === "POST") {
-    let id = "";
-    try { id = String(JSON.parse(await readBody(req)).id || ""); } catch {}
+    const b = await readJsonObj(req, res);
+    if (!b) return;
+    const id = String(b.id || "");
     if (!id) return sendJson(res, 400, { ok: false });
     const seen = readSeen(); seen.add(id);
     // 只留还在发布的那些 id，文件不会越积越大
     const live = new Set((data?.notices || []).map((n) => String(n.id)));
-    fs.mkdirSync(path.dirname(SEEN), { recursive: true });
-    fs.writeFileSync(SEEN, JSON.stringify({ dismissed: [...seen].filter((x) => live.has(x) || x === id) }));
+    if (!saveState(SEEN, { dismissed: [...seen].filter((x) => live.has(x) || x === id) }, { pretty: false })) {
+      return sendJson(res, 500, { ok: false });
+    }
     return sendJson(res, 200, { ok: true });
   }
   return NEXT;

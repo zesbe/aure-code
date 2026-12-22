@@ -1,26 +1,28 @@
   // ── 设置：弹窗。宽屏居中（左分类、右内容）；窄屏铺满，先列分类，点进去看一类，返回键回分类 ──
   var setOpen = false;
   var setCatShown = "-";   // 上次画的是哪一类：null = 窄屏的分类列表，"-" = 刚打开还没画过
-  let setFrom = null;
+  let setFrom = null, setBaseRead = Promise.resolve();
   function openSettings(cat) {
-    setFrom = document.activeElement;
+    if (!setOpen) { setFrom = document.activeElement; if (curPage) pausePageReads(curPage, false); }
     OV.closeAll();
     setOpen = true;
     MO.cancel($("set-ov"));
     $("set-ov").classList.remove("hidden");
     setCatOpen = cat || (pagesNarrow() ? null : setCatOpen || "general");
-    loadQuota().catch(() => {});
+    // 基础设置仍重读；各分类的额外读取由 enterSetCat 发起。
+    setBaseRead = refreshSettings(false);
     paintSetCats();
     renderSideNav();
     closeDrawer();
-    loadProviders(); loadModels(); loadPriv(); loadUpd(); loadNotify(); loadDev(); loadReconcile(false); loadFonts(); renderTbList(); renderAccent(); renderMsgActs();
     // 焦点进模态：不然键盘 / 读屏还停在被盖住的背景上（审查 P2-12）
     // 窄屏的分类列表没有选中项、关闭键也藏着：落到第一个看得见的控件（审查 #52 P2-12）
     requestAnimationFrame(() => { if (setOpen) focusInto($("set-ov"), $("set-cats").querySelector("button.on:not(.hidden)")); });
   }
   function closeSettings() {
     if (!setOpen) return;
+    if (setCatOpen === "device") window.CCApp?.leaveDeviceConsentPage?.();
     setOpen = false;
+    pauseSetReads();
     const ov = $("set-ov");
     MO.leave(ov, ov.classList.contains("narrow") ? "mo-out-push" : "mo-out-fade", 170, () => ov.classList.add("hidden"));
     setCatShown = "-";
@@ -29,11 +31,19 @@
     if ($("set-ov").contains(document.activeElement)) document.activeElement.blur();
     if (setFrom && setFrom.isConnected && setFrom.getClientRects().length) try { setFrom.focus({ preventScroll: true }); } catch {}
     setFrom = null;
+    // 有些按钮关设置后立即换整页；等本次点击处理完再判断是否需要恢复原页。
+    const visit = pageVisit;
+    Promise.resolve().then(() => { if (visit === pageVisit) resumePageReads(curPage); });
   }
   // Esc 关设置（窄屏先回分类列表）；菜单、弹层开着时 OV 在捕获阶段先接走了（审查 P2-12）
   addEventListener("keydown", (e) => { if (e.key === "Escape" && setOpen && !e.defaultPrevented) { e.preventDefault(); setBack(); } });
   // Tab 别跑出模态：挂在 window 上，焦点还在背景时也接得到（审查 #52 P2-12）；上面另开了 OV 弹层时归 OV 管
-  addEventListener("keydown", (e) => { if (e.key === "Tab" && setOpen && !OV.top()) trapTab($("set-ov"), e); }, true);
+  // 设置里开着轻菜单（自绘下拉框，OV 记成 menu、不锁 Tab）：焦点在菜单里就在菜单里转，不然锁回设置（#96 01-008）
+  addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || !setOpen || OV.hasModal()) return;
+    const m = OV.top();
+    trapTab(m && m.contains(document.activeElement) ? m : $("set-ov"), e);
+  }, true);
   // 开关、下拉框没有关联标题，读屏只念「复选框」：挂到同一行的粗体标题上（审查 P2-13）
   document.querySelectorAll("#tab-settings .srow").forEach((row, i) => {
     // 子行只有说明没有粗体标题（保活、开机自启、通知）：挂到那段说明上（审查 #52 P2-13）
@@ -125,6 +135,59 @@
   // ── 设置分类：宽屏左栏分类 + 右边一类的内容；窄屏先是分类列表，点进去才是内容 ──
   var setCatOpen = null;
   const pagesNarrow = () => innerWidth < 680;
+  let setVisit = 0, provPoll = 0;
+  function setVisible(cat, visit = setVisit) {
+    return setOpen && !document.hidden && setCatOpen === cat && visit === setVisit;
+  }
+  function provCatRetry(visit = setVisit) {
+    if (!setVisible("provider", visit)) return;
+    clearTimeout(provPoll);
+    provPoll = setTimeout(() => {
+      if (!setVisible("provider", visit)) return;
+      refreshSettings(false).then(() => { if (setVisible("provider", visit)) { loadProviders(); loadModels(); } });
+    }, 2000);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && setCatOpen === "device") window.CCApp?.leaveDeviceConsentPage?.();
+  });
+  function pauseSetReads() {
+    setVisit++;
+    clearTimeout(ST.poll); clearTimeout(privPoll); clearTimeout(updPoll); clearTimeout(provPoll);
+    if (typeof ntfPoll !== "undefined") clearTimeout(ntfPoll);
+    clearTimeout(devPoll); clearTimeout(fixTimer); clearTimeout(envFactsTimer);
+    clearWiTimers();
+    if (!setOpen || setCatOpen !== "provider") stopLoginWatch();
+  }
+  // 设备和更新没有静态设置项。发现前也能进；不支持时显示说明，而不是把正在看的分类拿掉。
+  const setDiscover = new Set(["device", "update"]);
+  function setDiscovery(cat, text) {
+    const pane = document.querySelector(`.set-cat[data-cat="${cat}"]:not(.mo-ghost)`);
+    const hasFields = pane.querySelector(":scope > .sblock:not(.hidden), :scope > .srow:not(.hidden)");
+    let el = pane.querySelector(".set-discovery");
+    if (!el) { el = document.createElement("p"); el.className = "tiny set-discovery"; el.setAttribute("role", "status"); pane.appendChild(el); }
+    el.classList.toggle("hidden", !!hasFields);
+    if (text) el.textContent = text;
+  }
+  function enterSetCat(cat, resumed = false) {
+    const visit = setVisit, live = () => setVisible(cat, visit);
+    if (!cat || !live()) return;
+    if (setDiscover.has(cat)) setDiscovery(cat, t("查询中…"));
+    switch (cat) {
+      case "general": loadFonts(); renderTbList(); renderAccent(); renderMsgActs(); renderWebToolSettings(); break;
+      case "provider": setBaseRead.then(() => { if (live()) { loadProviders(); loadModels(); } }); break;
+      case "claude": loadWorkIsland(); break;
+      case "run": loadExecMode(); loadPriv(); break;
+      case "storage": stOnOpen(); break;
+      case "usage": loadQuota(); break;
+      case "trouble": loadReconcile(false); loadEnvFacts(); break;
+      case "device":
+        Promise.all([loadPriv(), resumed ? undefined : loadNotify(), loadDev()]).then(() => { if (live()) setDiscovery(cat, t("不可用")); });
+        break;
+      case "update":
+        updOnOpen().then(() => { if (live()) setDiscovery(cat, t("不可用")); });
+        break;
+    }
+  }
   // 各类内容是异步填的：有行显示 / 隐藏就在下一帧重画分类（代替原来打开后固定等 900ms 再画一次）
   let setCatRaf = 0;
   new MutationObserver(() => { if (!setOpen || setCatRaf) return; setCatRaf = requestAnimationFrame(() => { setCatRaf = 0; paintSetCats(); }); })
@@ -141,15 +204,15 @@
       }
     }
     const narrow = pagesNarrow(), cats = [...document.querySelectorAll("#set-cats [data-cat]")];
-    // 一类里一项都没显示（比如开发端没有通知 / 更新）就连分类一起藏起来
-    const empty = (k) => ![...document.querySelectorAll(`.set-cat[data-cat="${k}"] > :is(.srow, .sblock)`)].some((f) => !f.classList.contains("hidden"));
+    const empty = (k) => !setDiscover.has(k) && !document.querySelector(`.set-cat[data-cat="${k}"]:not(.mo-ghost) > :is(.srow, .sblock):not(.hidden)`);
     cats.forEach((b) => b.classList.toggle("hidden", empty(b.dataset.cat)));
     if (!narrow && (!setCatOpen || empty(setCatOpen))) setCatOpen = "general";
     $("tab-settings").classList.toggle("set-list", narrow && !setCatOpen);
     $("tab-settings").classList.toggle("set-one", narrow && !!setCatOpen);
     cats.forEach((b) => b.classList.toggle("on", b.dataset.cat === setCatOpen));
-    // 每次进「更新」这一类都重新查一遍（不只读上回的结果）；离开再进来才算一次
-    if (setCatOpen === "update" && setCatShown !== "update") updOnOpen();
+    const changed = setCatShown !== setCatOpen;
+    if (changed && setCatShown === "device") window.CCApp?.leaveDeviceConsentPage?.();
+    if (changed) pauseSetReads();
     if (setCatShown !== "-" && setCatShown !== setCatOpen) {
       const cur = setCatOpen && document.querySelector(`.set-cat[data-cat="${setCatOpen}"]`);
       if (narrow) { if (cur) MO.play(cur, "mo-in-push", 1400); else if (!setCatOpen) MO.play($("set-cats"), "mo-in-back", 1400); }
@@ -161,6 +224,8 @@
     $("set-ov").classList.toggle("narrow", narrow);
     $("set-back").classList.toggle("hidden", !narrow);
     $("set-x").classList.toggle("hidden", narrow);
+    if (changed) enterSetCat(setCatOpen);
+    else if (setDiscover.has(setCatOpen)) setDiscovery(setCatOpen);
   }
   $("set-cats").addEventListener("click", (e) => {
     const b = e.target.closest("[data-cat]"); if (!b) return;
@@ -182,8 +247,14 @@
   $("tab-settings").addEventListener("click", (e) => {
     const p = e.target.closest(".sl p.clamp"); if (p && !e.target.closest("a, code")) p.classList.toggle("open");
   });
-  // 整页从顶栏下沿开始：顶栏高度随安全区 / 手机横屏压缩而变，量出来给 CSS
-  new ResizeObserver(() => document.documentElement.style.setProperty("--tbh", $("topbar").getBoundingClientRect().height + "px")).observe($("topbar"), { box: "border-box" });   // 外壳注入 --safe-t 只改内边距，内容盒不变；不看边框盒就漏掉，页面层会压住顶栏
+  // 整页从顶栏下沿开始：顶栏高度随安全区 / 手机横屏压缩而变，量出来给 CSS（高度没变不重写根变量）
+  let lastTbh = -1;
+  new ResizeObserver(() => {
+    const tb = $("topbar");
+    if (!tb) return;
+    const h = tb.getBoundingClientRect().height;
+    if (h !== lastTbh) { lastTbh = h; document.documentElement.style.setProperty("--tbh", h + "px"); }
+  }).observe($("topbar"), { box: "border-box" });   // 外壳注入 --safe-t 只改内边距，内容盒不变；不看边框盒就漏掉，页面层会压住顶栏
 
 
   // ── 交流群与参与：帮助页最后一节、更新说明卡片底部共用。群号为主，二维码点开才显示 ──
@@ -195,8 +266,8 @@
         <button type="button" class="cm-num" data-cm="copy" title="${esc(t("点一下复制群号"))}">${COMMUNITY.qq}</button>
         <button type="button" class="btn ghost sm" data-cm="qr">${esc(t("二维码"))}</button></div>
       <img class="cm-qr hidden" src="/qq-group.jpg" alt="${esc(t("QQ 交流群二维码"))}" loading="lazy">
-      ${compact ? "" : `<p>${esc(t("用起来有问题、有想法，欢迎进群聊。报 bug 最好走「设置 → 到 GitHub 反馈」，机型和自检结果会自动带上，群里消息一多就沉了。"))}</p>
-      <p>${esc(t("这个项目目前只有作者一个人在维护，非常需要帮手：译文校对、机型适配报告、组件配方、文档、代码都欢迎，不会写代码也能帮上忙。怎么参与见仓库里的贡献指南。"))}</p>`}
+      ${compact ? "" : `<p>${esc(t("日常交流欢迎进群；提交 Bug 建议走「设置 → 到 GitHub 反馈」（自动附带机型与自检信息）。"))}</p>
+      <p>${esc(t("欢迎参与翻译、测试、文档与开发，详见仓库贡献指南。"))}</p>`}
       <div class="cm-links"><a href="${COMMUNITY.discord}">Discord</a> · <a href="${R}/discussions">${esc(t("讨论区"))}</a> · <a href="${R}/issues">${esc(t("反馈问题"))}</a> · <a href="${R}/blob/main/${zh ? "CONTRIBUTING.zh-CN.md" : "CONTRIBUTING.md"}">${esc(t("参与开发"))}</a></div>
     </div>`;
   }
@@ -225,20 +296,43 @@
     const sv = $(id)?.querySelector("svg");
     return sv ? sv.outerHTML : "";
   }
-  async function loadHelp() {
-    const lang = /^zh/.test((window.I18N && I18N.lang) || "zh") ? "zh" : "en";
-    if (helpLang === lang) return spyHelp();
+  function markHelpTopics(body) {
+    // Auto 的说明是「权限与安全」里的加粗标题段落，不是下面那批「状态 · 厂商」折叠卡。
+    for (const title of body.querySelectorAll("p > strong:first-child")) {
+      if (/^(?:Does Auto mode say its safety check|自动模式提示安全检查)/.test(title.textContent)) title.parentElement.id = "help-auto-safety";
+    }
+  }
+  function focusHelpTopic(topic) {
+    if (topic !== "auto-safety") return;
+    const el = $("help-auto-safety");
+    if (!el) return;
+    if (el.tagName === "DETAILS") el.open = true;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  async function loadHelp(topic) {
+    // 只有简体有自己的一份；繁体（zh-Hant）没有译文就按注释回落英文，别再拉成简体（0.6.10 审计 195-L.1）
+    const lang = ((window.I18N && I18N.lang) || "zh") === "zh" ? "zh" : "en";
+    if (helpLang === lang) { spyHelp(); focusHelpTopic(topic); return; }
+    const ok = latest("help");
     const body = $("help-body"), toc = $("help-toc");
     body.innerHTML = `<p class="muted">${esc(t("加载中…"))}</p>`;
     try {
       const r = await fetch("/help/" + lang + ".md", { cache: "no-store" });
       if (!r.ok) throw new Error("HTTP " + r.status);
-      setHtml(body, renderMd(await r.text()));
+      const md = await r.text();
+      if (!ok()) return;
+      setHtml(body, renderMd(md));
       // 最后一节：交流群与参与（不写在 md 里：群号、二维码、链接要能点）
       body.insertAdjacentHTML("beforeend", `<h3>${esc(t("交流群与参与"))}</h3>` + communityHtml(false));
       if (!body.dataset.cm) { body.dataset.cm = "1"; communityBind(body); }
       helpLang = lang;
-    } catch (e) { body.innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+    } catch (e) {
+      if (!ok()) return;
+      // 只显示原始英文/HTTP 状态，用户既看不懂也没法重试（195-N.8）
+      body.innerHTML = `<div class="tiny err">${esc(t("帮助加载失败：{msg}", { msg: e.message }))}</div><div class="it-acts"><button class="btn ghost sm" id="help-retry">${esc(t("重试"))}</button></div>`;
+      $("help-retry").onclick = () => { helpLang = ""; loadHelp(); };
+      return;
+    }
     // 顶栏表 → 图例
     body.querySelectorAll("table").forEach((tb) => {
       const rows = [...tb.querySelectorAll("tr")].filter((tr) => tr.querySelector("td")).map((tr) => [...tr.children].map((td) => td.textContent.trim()));
@@ -284,7 +378,7 @@
       });
     }
     // 已知问题：「状态 · 厂商 · **标题**：说明」→ 可折叠卡片
-    const ISSUE_OK = ["修好了", "Fixed"], ISSUE_ALT = ["有绕法", "Workaround"];   // 帮助只有中英两份
+    const ISSUE_OK = ["修好了", "Fixed"], ISSUE_ALT = ["有绕法", "Workaround"]; /* i18n-ignore */   // 帮助只有中英两份
     body.querySelectorAll(".help-sec li").forEach((li) => {
       const m = li.innerHTML.match(/^\s*([^·<]+?)\s*·\s*([^·<]+?)\s*·\s*<strong>(.+?)<\/strong>\s*[：:]\s*([\s\S]*)$/);
       if (!m) return;
@@ -297,9 +391,11 @@
       li.remove();
       if (!ul.children.length) ul.remove();
     });
+    markHelpTopics(body);
     toc.innerHTML = secs.map((x) => `<button type="button" data-sec="${x.dataset.sec}">${esc(x.querySelector("h3").textContent)}</button>`).join("");
     $("help-q").value = "";
     spyHelp();
+    focusHelpTopic(topic);
   }
   // 帮助、更新日志共用：目录在哪、正文在哪
   const TOCS = { help: ["help-toc", "help-body"], changelog: ["cl-toc", "cl-body"] };
@@ -349,9 +445,26 @@
   // 第一次点开才取。五十多版、上百 KB：每版只先放标题和一个估了高度的空壳，进到视口上下一屏多的范围才渲染正文，
   // 离远了收回成量好高度的空壳 —— DOM 里任何时候只有眼前那几版。目录、滚动高亮、搜索和帮助页同一套，搜索查原文不用渲染。
   const CL = { lang: "", list: [], low: [], h: [], io: null };
+  function paintChangelogVersion() {
+    const cur = lastUpd.items?.find((x) => x.id === "app")?.current || state.serverStatus?.appVersion;
+    for (const h of $("cl-body").querySelectorAll("h3[data-v]")) {
+      const badge = h.querySelector(".pill");
+      if (h.dataset.v === cur && !badge) {
+        const el = document.createElement("span"); el.className = "pill acc"; el.textContent = t("当前版本"); h.children[0].after(el);
+      } else if (h.dataset.v !== cur && badge) badge.remove();
+    }
+  }
+  async function loadChangelogVersion() {
+    const visit = pageVisit;
+    if (!pageVisible("changelog", visit)) return;
+    if (!lastUpd.items) await readUpdateStatus().catch(() => {});
+    if (pageVisible("changelog", visit)) paintChangelogVersion();
+  }
   async function loadChangelog() {
-    const lang = /^zh/.test((window.I18N && I18N.lang) || "zh") ? "zh" : "en";
+    // 同帮助页：繁体没有单独一份，回落英文（0.6.10 审计 195-L.1）
+    const lang = ((window.I18N && I18N.lang) || "zh") === "zh" ? "zh" : "en";
     if (CL.lang === lang) return spyToc("changelog");
+    const ok = latest("changelog");
     const body = $("cl-body"), toc = $("cl-toc");
     if (CL.io) { CL.io.disconnect(); CL.io = null; }
     toc.innerHTML = "";
@@ -361,17 +474,24 @@
       const r = await fetch("/changelog/" + lang + ".json", { cache: "no-store" });
       if (!r.ok) throw new Error("HTTP " + r.status);
       list = await r.json();
-    } catch (e) { body.innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+      if (!ok()) return;
+    } catch (e) {
+      if (!ok()) return;
+      // 和帮助页同一口径：说清楚是哪一步失败，并给重试（195-N.8）
+      body.innerHTML = `<div class="tiny err">${esc(t("更新日志加载失败：{msg}", { msg: e.message }))}</div><div class="it-acts"><button class="btn ghost sm" id="cl-retry">${esc(t("重试"))}</button></div>`;
+      $("cl-retry").onclick = () => { CL.lang = ""; loadChangelog(); };
+      return;
+    }
     CL.lang = lang; CL.list = list; CL.h = []; CL.low = list.map((x) => ("v" + x.v + "\n" + x.md).toLowerCase());
-    const cur = ((lastUpd && lastUpd.items) || []).find((x) => x.id === "app")?.current || "";
     // 估高：按这一栏能放几个字折行，再加段落间距；渲染时量出真高，差的那点在 clShow 里补回滚动位置
     const w = Math.max(240, body.clientWidth || 600), cpl = w / (lang === "zh" ? 14.5 : 7.4);
     const est = (md) => Math.round(md.split("\n").reduce((h, l) => h + (l.trim() ? Math.max(1, Math.ceil(l.length / cpl)) * 24.5 : 10), 0));
-    body.innerHTML = list.map((x, i) => `<section class="help-sec cl-sec" data-sec="c${i}"><h3><span>v${esc(x.v)}</span>` +
-      (x.v === cur ? `<span class="pill acc">${esc(t("当前版本"))}</span>` : "") +
+    body.innerHTML = list.map((x, i) => `<section class="help-sec cl-sec" data-sec="c${i}"><h3 data-v="${esc(x.v)}"><span>v${esc(x.v)}</span>` +
       `<span class="cl-date">${esc(x.date || t("未发布"))}</span></h3><div class="cl-md" data-i="${i}" style="height:${est(x.md)}px"></div></section>`).join("");
     toc.innerHTML = list.map((x, i) => `<button type="button" data-sec="c${i}">v${esc(x.v)}</button>`).join("");
     $("cl-q").value = "";
+    paintChangelogVersion();
+    if (CL.io) { CL.io.disconnect(); CL.io = null; }
     CL.io = new IntersectionObserver((ents) => ents.forEach((e) => clShow(e.target, e.isIntersecting)), { root: $("page-body"), rootMargin: "120% 0px" });
     body.querySelectorAll(".cl-md").forEach((el) => CL.io.observe(el));
     spyToc("changelog");

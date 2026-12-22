@@ -5,27 +5,60 @@
 // 接口（provider）也按会话：单独选过模型（含 "" = 接口默认）的会话钉在记下的那家，全局切了接口它也照旧用那家；
 // 只选过思考强度的（model 为 null）模型和接口都跟着全局默认。记下的那家被删了，这条就当没有。
 // 存储：home/ccapp-session-models.json  { 会话号: { model, effort, provider, at } }，留最近 3000 条。
-import fs from "node:fs";
 import path from "node:path";
-import { CFG } from "./config.mjs";
-import { NEXT, readBody, sendJson } from "./http.mjs";
+import { CFG, log, tz } from "./config.mjs";
+import { isObj, loadState, saveState, stateUnread } from "./statefile.mjs";
+import { NEXT, readJsonObj, sendJson } from "./http.mjs";
 import { PROVIDER, providerById } from "./providers.mjs";
 import { SETTINGS } from "./settings-store.mjs";
 import { cachedModels, effortLevelsOf, normEffort } from "./models.mjs";
 import { projectById, projectDefaults, projectOfDir } from "./projects.mjs";
 import { findSessionFile, peekSession } from "./sessions.mjs";
+import { onShutdown } from "./crashguard.mjs";
 
 const FILE = path.join(CFG.home, "ccapp-session-models.json");
-let DB = {};
-try { DB = JSON.parse(fs.readFileSync(FILE, "utf8")) || {}; } catch {}
+// 文件是 [] 或原语时：数组写进去的键会被 JSON.stringify 丢掉（钉选全没）、原语上写属性直接抛 TypeError（195-Z.6 / 197-9.4）
+const sessShape = (j) => {
+  if (!isObj(j)) return undefined;
+  const out = {};
+  for (const [sid, r] of Object.entries(j)) {
+    if (!isObj(r)) continue;
+    out[sid] = {
+      model: typeof r.model === "string" || r.model === null ? r.model : null,
+      effort: typeof r.effort === "string" || r.effort === null ? r.effort : null,
+      provider: typeof r.provider === "string" ? r.provider : null,
+      at: Number.isFinite(+r.at) ? +r.at : 0,
+    };
+  }
+  return out;
+};
+let DB = loadState(FILE, { shape: sessShape, fallback: () => ({}) }).data;
 let saveT = 0;
+function saveNow() {
+  const ids = Object.keys(DB);
+  if (ids.length > 3000) for (const id of ids.sort((a, b) => (DB[a].at || 0) - (DB[b].at || 0)).slice(0, ids.length - 3000)) delete DB[id];
+  const ok = saveState(FILE, DB, { pretty: false });
+  if (!ok) log("会话模型记录没保存上（存储满了或没有权限）");
+  return ok;
+}
 function save() {
-  clearTimeout(saveT);
-  saveT = setTimeout(() => {
-    const ids = Object.keys(DB);
-    if (ids.length > 3000) for (const id of ids.sort((a, b) => (DB[a].at || 0) - (DB[b].at || 0)).slice(0, ids.length - 3000)) delete DB[id];
-    try { fs.writeFileSync(FILE + ".tmp", JSON.stringify(DB)); fs.renameSync(FILE + ".tmp", FILE); } catch {}
-  }, 300);
+  clearTimeout(saveT); saveT = 0;
+  saveT = setTimeout(() => { saveT = 0; saveNow(); }, 300);
+  return true;
+}
+/** SIGTERM 收尾：把 300ms 防抖里还没落盘的那一段写下去（server.mjs 的退出流程要调，195-W.2） */
+export function flushSessModel() { clearTimeout(saveT); saveT = 0; return saveNow(); }
+onShutdown("会话模型", flushSessModel);   // 退出流程 runShutdown() 会调；不再靠 server.mjs 记得（196-状态写.2）
+/** 会话彻底删掉时清掉它钉的模型/接口（196-真机.1） */
+export function forgetSessModel(sid) {
+  if (stateUnread(FILE)) DB = loadState(FILE, { shape: sessShape, fallback: () => ({}) }).data;
+  if (stateUnread(FILE)) return false;
+  if (!sid || !Object.hasOwn(DB, sid)) return true;
+  const before = DB[sid];
+  delete DB[sid];
+  if (saveNow()) return true;
+  DB[sid] = before;
+  return false;
 }
 
 /** 这个会话记下的选择；没记过、或记的那家已经不在了，返回 null */
@@ -34,6 +67,11 @@ export function sessModel(sid) {
   if (!r) return null;
   if (r.model != null && !providerById(r.provider)) return null;
   return r;
+}
+/** 这个会话钉过一家、那家后来删掉了：返回那家的 id（旧记录没记 provider 的不算），否则 "" */
+export function sessLostProvider(sid) {
+  const r = sid && DB[sid];
+  return r && r.model != null && typeof r.provider === "string" && r.provider && !providerById(r.provider) ? r.provider : "";
 }
 /** 这个会话用哪家：钉了模型就是记下的那家，否则全局生效的那家 */
 export function sessProvider(sid) {
@@ -89,8 +127,17 @@ export function effectiveModel(sid, projectId, over) {
     const want = model || pp.defaultModel, list = cachedModels(pp), mi = (want ? list.find((m) => m.id === want) : list[0]) || {};
     if (!effortLevelsOf(mi, pp).includes(effort)) effortRun = normEffort(mi, effort, pp) || "";
   }
+  const inhPp = (pdef.provider && providerById(pdef.provider)) || PROVIDER;
+  const inhModel = (inhPp.id === (pdef.provider || PROVIDER.id) ? pdef.model : "") || (inhPp.id === PROVIDER.id ? SETTINGS.model || "" : "");
+  const inhEffort = (pdef.effort || SETTINGS.effort) || "";
+  let inhEffortRun = inhEffort;
+  if (inhEffort && !inhPp.local) {
+    const want = inhModel || inhPp.defaultModel, list = cachedModels(inhPp), mi = (want ? list.find((m) => m.id === want) : list[0]) || {};
+    if (!effortLevelsOf(mi, inhPp).includes(inhEffort)) inhEffortRun = normEffort(mi, inhEffort, inhPp) || "";
+  }
   return { model, effort, effortRun, provider: pp.id, ownProvider: pp.id !== PROVIDER.id, own: !!r,
     defaultModel: pp.defaultModel || null,
+    inherited: { provider: inhPp.id, model: inhModel, defaultModel: inhPp.defaultModel || null, effort: inhEffort, effortRun: inhEffortRun },
     rec: r ? { model: r.model, effort: r.effort, provider: r.provider } : null };   // 原样的记录：null 的字段是「跟随默认」
 }
 
@@ -105,8 +152,8 @@ export async function routeSessModel(req, res, u, p) {
     return sendJson(res, 200, effectiveModel(q("id") || "", q("project"), { provider: q("provider"), model: q("model"), effort: q("effort") }));
   }
   if (req.method === "POST") {
-    let b = {};
-    try { b = JSON.parse((await readBody(req)) || "{}"); } catch {}
+    const b = await readJsonObj(req, res);
+    if (!b) return;
     const patch = {};
     if (typeof b.model === "string") patch.model = b.model.trim().slice(0, 200);
     if (typeof b.effort === "string") patch.effort = b.effort.trim().slice(0, 20);
@@ -115,7 +162,9 @@ export async function routeSessModel(req, res, u, p) {
       if (!providerById(b.provider)) return sendJson(res, 400, { error: "provider" });
       patch.provider = b.provider;
     }
+    const before = { ...DB };
     if (b.reset) clearSessModel(String(b.id)); else setSessModel(String(b.id), patch);
+    if (!flushSessModel()) { DB = before; return sendJson(res, 500, { ok: false, error: "write_failed", message: tz("没保存上：存储满了或没有权限") }); }
     return sendJson(res, 200, { ok: true, ...effectiveModel(String(b.id)) });
   }
   return NEXT;

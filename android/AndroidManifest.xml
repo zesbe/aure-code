@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="cc.codroid"
-    android:versionCode="105"
-    android:versionName="0.5.19">
+    android:versionCode="155"
+    android:versionName="0.8.5">
 
     <!-- targetSdk 28：29 起禁止执行应用可写目录里的程序（W^X），工具链只能「经加载器」跑（Env.applyLoader）。
          build.sh 的 TARGET_SDK=36 会改这一行出 36 的包；下面为 36 加的声明在 28 的包里都不改变行为 -->
@@ -16,6 +16,15 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 内置工作岛：Android 16+ 标准实时通知（Live Updates / 灵动胶囊 / 流体云 / 超级岛），API < 36 自动忽略 -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <!-- 内置工作岛兜底：可选悬浮胶囊（默认关闭，仅用户主动开启并授予悬浮窗权限时使用） -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 锁屏验证（Consent.java）：安卓 11+ 用 BiometricPrompt 验过锁屏才把安全开关存到下次启动。
+         平台从 28 起要求调用方声明 USE_BIOMETRIC（普通权限，装时自动授予，不弹框；更老的系统不认这条，无影响）。
+         本应用不调 FingerprintManager，废弃的 USE_FINGERPRINT 不需要；缺这条时 authenticate() 会直接抛
+         SecurityException「Must have USE_BIOMETRIC permission」，系统验证框根本弹不出来。 -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- Shizuku：调试提权（以 shell 身份执行），见 Priv.java -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <!-- 自更新、一键装 Shizuku：PackageInstaller 会话（每次仍由用户在系统弹窗里确认），见 Apk.java -->
@@ -79,10 +88,22 @@
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|navigation" />
+        <!-- 用户自定义 Web 入口：独立进程 + 独立 WebView 数据目录，绝不嵌回主界面 Cookie 分区 -->
+        <activity
+            android:name=".WebToolActivity"
+            android:process=":webtool"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|navigation" />
+        <!-- 任务亲和性置空：别的应用声明同名 taskAffinity 也挤不进我们的任务栈冒充界面（StrandHogg 类，11-03 审查 L-21） -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:allowTaskReparenting="false"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Launch"
@@ -144,6 +165,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
 
@@ -171,5 +193,19 @@
             </intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/a11y" />
         </service>
+
+        <!-- 私有恢复最终切换：主进程死亡后才提交，避免旧首选项、WebView 和更新线程写回。短时、非导出、非粘性 -->
+        <service
+            android:name=".PrivateBackupService"
+            android:process=":privatebackup"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="One-shot private-data restore commit after the main app process has exited" />
+        </service>
+
+        <!-- 激活 Shizuku 时触发 binder 补投的一次性进程（见 ShzNudge.java）。不导出 -->
+        <service android:name=".ShzNudge" android:process=":shznudge" android:exported="false" />
     </application>
 </manifest>

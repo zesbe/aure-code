@@ -10,8 +10,11 @@ import { RUNS } from "./runs.mjs";
 import { NEXT, readBody, sendJson } from "./http.mjs";
 import { termEnv } from "./terminal.mjs";
 import { compIndex, compIndexCache, compRun, sha256File } from "./components.mjs";
-import { runEmit } from "./queue.mjs";
+import { readSmallFile } from "./saferead.mjs";
+import { guarded } from "./crashguard.mjs";
+import { END_HOOKS, runEmit } from "./queue.mjs";
 import { privCall } from "./usage.mjs";
+import { ucAppBegin, ucAppWrote } from "./userconf.mjs";
 
 // ── 端侧小模型：网关按需拉起 llama-server，空闲一阵自动停（模型常驻要占好几 GB 内存） ──
 // 模型放 /sdcard/cccodroid/models（和 llama-cpp 组件的 llama-run 同一个目录）或 home/models。
@@ -21,14 +24,59 @@ import { privCall } from "./usage.mjs";
 const LOCAL_MODEL_DIRS = PREFIX ? ["/sdcard/cccodroid/models", path.join(CFG.home, "models")] : [];
 const LLAMA_IDLE_MS = 10 * 60e3;
 const LLAMA_LOG = path.join(CFG.home, ".cache", "llama-server.log");
+// 运行标记：网关被 SIGKILL 时 detached 的 llama-server 会被 init 收养，新网关认不回来（0.6.9 审计 195-F.1/T.4）
+const LLAMA_PID = path.join(CFG.home, ".cache", "llama-server.pid");
 const llamaBin = () => PREFIX ? path.join(PREFIX, "bin", "llama-server") : "";
-export const LL = { child: null, file: "", id: "", sig: "", gpu: false, state: "off", since: 0, lastUse: 0, err: "", run: null, loadMs: 0 };
+export const LL = { child: null, file: "", id: "", sig: "", gpu: false, state: "off", since: 0, lastUse: 0, err: "", loadMs: 0 };
+// 一个 llama-server、一个槽，可能同时有好几轮端侧对话排着。以前只记最后一轮（LL.run），后开始的会盖掉前面的：
+// 另一轮收不到预填进度、服务崩了也不知道为什么；换模型时那根指针还可能指着已经结束的一轮，
+// 误判成没人用，把别人正在答题的服务停掉（稳定性报告 FIND-009）。改成记所有还没结束的端侧轮次。
+const LL_RUNS = new Set();
+let llRunsHooked = false;
+/** 这一轮开始用端侧模型：记下来，这一轮结束时由 END_HOOKS 摘掉 */
+export function localRunAttach(run) {
+  if (!run) return;
+  LL_RUNS.add(run);
+  if (!llRunsHooked) { llRunsHooked = true; END_HOOKS.push((r) => LL_RUNS.delete(r)); }
+}
+function liveRuns() {
+  for (const r of LL_RUNS) if (r.ended || r.aborted) LL_RUNS.delete(r);
+  return [...LL_RUNS];
+}
+function awaitWithRunAbort(promise, run) {
+  if (!run) return promise;
+  if (run.aborted) { LL_RUNS.delete(run); return Promise.reject(new Error("aborted")); }
+  return new Promise((resolve, reject) => {
+    const iv = setInterval(() => {
+      if (run.aborted || run.ended) {
+        clearInterval(iv);
+        LL_RUNS.delete(run);
+        reject(new Error("aborted"));
+      }
+    }, 200);
+    iv.unref?.();
+    promise.then(
+      (v) => { clearInterval(iv); if (run.aborted || run.ended) { LL_RUNS.delete(run); reject(new Error("aborted")); } else resolve(v); },
+      (e) => { clearInterval(iv); LL_RUNS.delete(run); reject(e); }
+    );
+  });
+}
+/** 把一条端侧提示发给所有还在用它的轮次；emit 可换实现（测试用） */
+export function localRunNote(key, text, emit = runEmit) {
+  const runs = liveRuns();
+  for (const r of runs) emit(r, { type: "note", key, text });
+  return runs.length;
+}
 const LOCAL_MODE_FILE = path.join(CFG.home, ".cccodroid", "local-mode.json");
 
 /** 自定义模式的配置：{ have, ok, cfg } 或 { have, ok:false, err }。每次现读，改完下一条消息就生效 */
 function localCustom() {
-  let raw;
-  try { raw = fs.readFileSync(LOCAL_MODE_FILE, "utf8"); } catch { return { have: false, ok: false, path: LOCAL_MODE_FILE }; }
+  // FIFO/设备/软链不能裸读：会同步阻塞或无限读（审查 11-05）
+  const raw = readSmallFile(LOCAL_MODE_FILE, 64 << 10);
+  if (raw == null) {
+    try { fs.lstatSync(LOCAL_MODE_FILE); return { have: true, ok: false, err: tz("local-mode.json 不是普通文件"), path: LOCAL_MODE_FILE }; }
+    catch { return { have: false, ok: false, path: LOCAL_MODE_FILE }; }
+  }
   const bad = (err) => ({ have: true, ok: false, err, path: LOCAL_MODE_FILE });
   let j; try { j = JSON.parse(raw); } catch (e) { return bad("JSON: " + e.message); }
   if (!j || typeof j !== "object" || Array.isArray(j)) return bad(tz("顶层要是一个对象"));
@@ -40,7 +88,9 @@ function localCustom() {
     return bad(tz("llamaArgs 要是文本数组（最多 40 项）"));
   if (j.ctx != null && !(Number.isInteger(j.ctx) && j.ctx >= 512 && j.ctx <= 262144)) return bad(tz("ctx 要是 512 到 262144 之间的整数"));
   // 这几个由网关管，用户改了就接不上
-  const owned = (j.llamaArgs || []).find((x) => ["-m", "--model", "--host", "--port", "-np", "--parallel"].includes(x));
+  // 按参数名归一化（支持 --opt=value），并且把能改鉴权/监听地址的也挡住
+  const OWNED = new Set(["-m", "--model", "--host", "--port", "-np", "--parallel", "--api-key", "--api-key-file"]);
+  const owned = (j.llamaArgs || []).find((x) => OWNED.has(String(x).split("=")[0]));
   if (owned) return bad(tz("llamaArgs 里不能改 {k}（由网关管）", { k: owned }));
   return { have: true, ok: true, path: LOCAL_MODE_FILE,
     cfg: { label: j.label || tz("自定义"), tools: j.tools || "", systemPrompt: j.systemPrompt || "", llamaArgs: j.llamaArgs || [], ctx: j.ctx || 0 } };
@@ -52,6 +102,12 @@ export function localCustomActive() {
   return c.ok ? c.cfg : null;
 }
 let llStarting = null;
+let llStartingSig = "";
+let llStartingId = "";
+let llWaiters = 0;
+let llLeaseUntil = 0;
+let llLeaseSig = "";
+const LLAMA_HANDOFF_LEASE_MS = 5000;
 
 export function localModels() {
   const out = [], seen = new Set();
@@ -99,28 +155,87 @@ function llamaInfo() {
       tools: cust.ok ? cust.cfg.tools : "", skill: LOCAL_SKILL_FILE },
     can: !!PREFIX, bin: !!PREFIX && fs.existsSync(llamaBin()), gpu: !!PREFIX && llamaGpu(),
     ctx: llamaCtx(), threads: llamaThreads(), memTotal: memTotalKB() * 1024, memAvail: memAvailKB() * 1024,
-    dirs: LOCAL_MODEL_DIRS, models: localModels().map(({ id, size, file }) => ({ id, size, file })),
+    // 真正写得进去的那个放最前：没有存储权限时模型落在 home/models，界面不该还显示 /sdcard（0.6.9 审计 196 共享存储）
+    dirs: (() => { try { const d = modelDir(); return [d, ...LOCAL_MODEL_DIRS.filter((x) => x !== d)]; } catch { return LOCAL_MODEL_DIRS; } })(),
+    models: localModels().map(({ id, size, file }) => ({ id, size, file })),
     mode: SETTINGS.localMode === "custom" ? "custom" : "chat",
     server: { state: LL.state, model: LL.id, since: LL.since, lastUse: LL.lastUse, err: LL.err, loadMs: LL.loadMs, idleMs: LLAMA_IDLE_MS },
   };
 }
 
-/** 确保 llama-server 跑着、载的是要的模型。note(key, text) 往当前这一轮里报进度 */
-export async function ensureLlama(want, note) {
+/** 确保 llama-server 跑着、载的是要的模型。note(key, text) 往当前这一轮里报进度；
+ *  run（可选）在加载期即挂载占位，防止并发异模型请求在加载完成→开跑间隙抢杀刚载好的模型 */
+export async function ensureLlama(want, note, run = null) {
   const list = localModels();
-  const m = list.find((x) => x.id === want) || list[0];
+  // 会话钉住的模型被删了：以前静默换成列表里最小那个，顶栏却还显示原模型（0.6.9 审计 195-F.7）
+  const m = want ? list.find((x) => x.id === want) : list[0];
+  if (want && !m) throw new Error(tz("会话钉住的端侧模型 {model} 已经不在了，请在模型面板重新选一个", { model: String(want).slice(0, 120) }));
   if (!m) throw new Error(tz("还没有端侧模型：把 .gguf 文件放进 {dir}", { dir: LOCAL_MODEL_DIRS[0] }));
   if (!fs.existsSync(llamaBin())) throw new Error(tz("没装 llama.cpp：到「扩展」页装 llama-cpp 组件"));
   LL.lastUse = Date.now();
   const sig = llamaPlan(m).sig;
-  if (LL.child && LL.sig === sig && LL.state === "ready" && await llamaHealthy()) return m;
-  if (llStarting && LL.sig === sig) { await llStarting; return m; }
-  if (llStarting) { try { await llStarting; } catch {} }
+  if (LL.child && LL.sig === sig && LL.state === "ready" && await llamaHealthy()) {
+    llLeaseSig = sig;
+    llLeaseUntil = Date.now() + LLAMA_HANDOFF_LEASE_MS;
+    if (run) localRunAttach(run);
+    return m;
+  }
+  await verifySharedModel(m, note);
+  // 同模型/参数已在加载中：共享这次加载，并把等待方计入占位，避免加载刚结束就被别的会话抢换
+  if (llStarting && llStartingSig === sig) {
+    llWaiters++;
+    try { await awaitWithRunAbort(llStarting, run); } finally { llWaiters--; }
+    llLeaseSig = sig;
+    llLeaseUntil = Date.now() + LLAMA_HANDOFF_LEASE_MS;
+    if (run) localRunAttach(run);
+    return m;
+  }
+  // 另一会话正在加载不同模型：直接报忙拒绝，绝不等它加载几十秒完后立刻杀掉
+  if (llStarting && llStartingSig && llStartingSig !== sig) {
+    throw new Error(tz("端侧模型 {model} 正在另一个会话里用，等它答完再换模型", { model: llStartingId || LL.id || m.id }));
+  }
+  // 只有一个服务、一个槽：另一个会话正用着它（或刚加载完处于交接租约期内）时换模型，会把那边掐断（#97 02-007 / 并发加载抢占）。
+  // 看的是所有还活着的端侧轮次、等待加载的调用和短期交接租约
+  const leasedOther = llLeaseSig && llLeaseSig !== sig && Date.now() < llLeaseUntil;
+  if (LL.child && LL.sig !== sig && (liveRuns().length || llWaiters > 0 || leasedOther)) {
+    throw new Error(tz("端侧模型 {model} 正在另一个会话里用，等它答完再换模型", { model: LL.id }));
+  }
   if (LL.child) llamaStop("换模型或参数");
-  llStarting = llamaStart(m, note).finally(() => { llStarting = null; });
-  await llStarting;
+  llStartingSig = sig;
+  llStartingId = m.id;
+  if (run) localRunAttach(run);
+  llStarting = llamaStart(m, note).then(() => {
+    llLeaseSig = sig;
+    llLeaseUntil = Date.now() + LLAMA_HANDOFF_LEASE_MS;
+  }).finally(() => {
+    llStarting = null;
+    llStartingSig = "";
+    llStartingId = "";
+  });
+  await awaitWithRunAbort(llStarting, run);
   return m;
 }
+// /sdcard 上的模型别的应用也能改写：加载前按目录里记的 sha256 核一遍（没有哈希的至少核 GGUF 头），
+// 同一个文件在本进程里核过一次就记着（0.6.9 审计 196 网关安全二轮）
+const MODEL_VERIFIED = new Map();
+async function verifySharedModel(m, note) {
+  if (!/^\/sdcard\//.test(m.file)) return;
+  let st; try { st = fs.statSync(m.file); } catch { return; }
+  const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  if (MODEL_VERIFIED.get(m.file) === key) return;
+  const e = modelCatalog().find((x) => x.id === m.id);
+  note && note("load", tz("正在核对端侧模型文件…"));
+  if (e && e.sha256) {
+    if ((await sha256File(m.file, null)) !== e.sha256) throw new Error(tz("端侧模型文件被改过（校验不符），为安全起见不加载：{file}", { file: m.id }));
+  } else {
+    const fd = fs.openSync(m.file, "r"), head = Buffer.alloc(4);
+    try { fs.readSync(fd, head, 0, 4, 0); } finally { fs.closeSync(fd); }
+    if (head.toString("latin1") !== "GGUF") throw new Error(tz("端侧模型文件不是 GGUF（可能被改过），不加载：{file}", { file: m.id }));
+  }
+  MODEL_VERIFIED.set(m.file, key);
+  if (MODEL_VERIFIED.size > 16) MODEL_VERIFIED.delete(MODEL_VERIFIED.keys().next().value);
+}
+
 /** 这次该用什么参数起服务。sig 不同（换模型、换模式、GPU 回退）就得重启 */
 function llamaPlan(m) {
   const gpu = llamaGpu(), ctx = llamaCtx();
@@ -141,26 +256,33 @@ function llamaStart(m, note) {
     log(`[local] 启动 llama-server：${m.id}（${gpu ? "GPU" : "CPU"}，上下文 ${ctx}）`);
     note && note("load", tz("正在加载端侧模型 {name}（{how}）…", { name: m.id, how: gpu ? "GPU" : "CPU" }));
     const c = spawn(argv[0], argv.slice(1), { env: termEnv(), cwd: CFG.home, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    try { fs.mkdirSync(path.dirname(LLAMA_PID), { recursive: true }); fs.writeFileSync(LLAMA_PID, JSON.stringify({ pid: c.pid, gw: process.pid, at: Date.now() }), { mode: 0o600 }); } catch {}
     Object.assign(LL, { child: c, file: m.file, id: m.id, sig, gpu, state: "loading", since: Date.now(), err: "", loadMs: 0 });
-    let tail = "", lastNote = 0;
+    let tail = "", lastNote = 0, listened = false;
+    // 端口是固定的，别的应用能先占上它、对 /health 回 200：光看 health 会把提示词和钥匙送给它（11-04 报告）。
+    // 还要看到自己这个子进程打出「listening … 端口」那行（占不上端口它会报错退出，不会打这行）
+    const LISTEN = new RegExp(`listening[^\\n]*\\b${LLAMA_PORT}\\b`, "i");
     const eat = (d) => {
       try { fs.writeSync(logFd, d); } catch {}
       tail = (tail + d).slice(-6000);
+      if (!listened && LISTEN.test(tail)) listened = true;
       // 读提示的进度（llama-server 每读一批打一行 progress = 0.41）报给当前这一轮：首字前别让人干等
       const s = String(d), mm = s.match(/prompt processing, n_tokens =\s*(\d+), progress = ([\d.]+)/g);
-      if (mm && LL.run && !LL.run.ended && Date.now() - lastNote > 1500) {
+      if (mm && liveRuns().length && Date.now() - lastNote > 1500) {
         const last = mm[mm.length - 1].match(/n_tokens =\s*(\d+), progress = ([\d.]+)/);
         const pct = Math.round(Number(last[2]) * 100);
         lastNote = Date.now();
-        runEmit(LL.run, { type: "note", key: "prefill", text: tz("端侧模型正在读提示：{pct}%", { pct }) });
+        localRunNote("prefill", tz("端侧模型正在读提示：{pct}%", { pct }));
       }
     };
-    c.stdout.on("data", eat); c.stderr.on("data", eat);
+    c.stdout.on("data", guarded("llama stdout", eat)); c.stderr.on("data", guarded("llama stderr", eat));
     let done = false;
     const fail = (msg) => { if (done) return; done = true; LL.state = "error"; LL.err = msg; reject(new Error(msg)); };
-    c.on("error", (e) => fail(e.message));
-    c.on("close", (code) => {
+    c.on("error", (e) => { try { fail(e.message); } catch {} });
+    c.on("close", guarded("llama close", (code) => {
       try { fs.closeSync(logFd); } catch {}
+      // 这个进程退出了：运行标记只删自己那份（换模型时新进程可能已经写了新的）
+      try { const j = JSON.parse(fs.readFileSync(LLAMA_PID, "utf8")); if (j && j.pid === c.pid) fs.rmSync(LLAMA_PID, { force: true }); } catch {}
       const ours = LL.child === c, wasReady = LL.state === "ready";     // ours：不是网关自己停的（llamaStop 会先把 child 清掉）
       if (ours) Object.assign(LL, { child: null, state: LL.state === "error" ? "error" : "off" });
       log(`[local] llama-server 退出 rc=${code}`);
@@ -168,19 +290,19 @@ function llamaStart(m, note) {
       if (ours && wasReady) {
         const why = tail.split("\n").filter((l) => /error|failed|DeviceLost|out of memory/i.test(l)).pop() || "";
         Object.assign(LL, { state: "error", err: tz("llama-server 意外退出（rc={code}）", { code }) + (why ? "：" + why.trim().slice(0, 200) : "") });
-        if (LL.run && !LL.run.ended) runEmit(LL.run, { type: "note", key: "crash", text: LL.err });
+        localRunNote("crash", LL.err);
       }
       // 加载中被网关自己停掉（停服务、换模型）：不是「没起来」，别把状态改成出错（审查 v0.5.3 B8）
       if (!ours) { if (!done) { done = true; reject(new Error(tz("已停止"))); } return; }
       const why = tail.split("\n").filter((l) => /error|failed|out of memory|unable/i.test(l)).pop() || "";
       fail(tz("端侧模型没起来") + (why ? "：" + why.trim().slice(0, 200) : `（rc=${code}）`));
-    });
+    }));
     const t0 = Date.now();
     (async () => {
       while (!done && Date.now() - t0 < 240e3) {
         await new Promise((r) => setTimeout(r, 500));
         if (done) return;
-        if (await llamaHealthy()) {
+        if (listened && c.exitCode === null && c.signalCode === null && await llamaHealthy()) {
           done = true;
           Object.assign(LL, { state: "ready", loadMs: Date.now() - t0, lastUse: Date.now() });
           log(`[local] 模型已加载 ${m.id}（${Math.round(LL.loadMs / 100) / 10}s）`);
@@ -193,18 +315,38 @@ function llamaStart(m, note) {
   });
 }
 function llamaStop(why) {
+  llLeaseUntil = 0;
+  llLeaseSig = "";
   const c = LL.child;
   if (!c) return;
   log(`[local] 停 llama-server（${why}）`);
-  Object.assign(LL, { child: null, state: "off", run: null });
+  Object.assign(LL, { child: null, state: "off" });
   try { killTree(c); } catch {}
+  try { const j = JSON.parse(fs.readFileSync(LLAMA_PID, "utf8")); if (j && j.pid === c.pid) fs.rmSync(LLAMA_PID, { force: true }); } catch {}
+}
+/** 新网关起来时：上一任留下的 llama-server 还占着端口和几 GB 内存，认准了清掉（0.6.9 审计 195-F.1） */
+function llamaReap() {
+  let j = null; try { j = JSON.parse(fs.readFileSync(LLAMA_PID, "utf8")); } catch {}
+  if (!j || !Number.isInteger(j.pid) || j.pid <= 0) { try { fs.rmSync(LLAMA_PID, { force: true }); } catch {} return; }
+  // 标记的网关还活着（双网关重叠启动）：那是人家的服务，别动
+  if (Number.isInteger(j.gw) && j.gw !== process.pid) { try { process.kill(j.gw, 0); return; } catch {} }
+  let alive = false; try { process.kill(j.pid, 0); alive = true; } catch {}
+  let mine = false; try { mine = fs.readFileSync(`/proc/${j.pid}/cmdline`, "utf8").includes("llama-server"); } catch {}
+  if (alive && mine) {
+    log(`[local] 清掉上一任网关留下的 llama-server（pid ${j.pid}）`);
+    try { killTree({ pid: j.pid }); } catch {}
+  }
+  try { fs.rmSync(LLAMA_PID, { force: true }); } catch {}
 }
 // 空闲自动停：没有在跑的会话、十分钟没用过，就把模型卸掉还内存
-if (PREFIX) setInterval(() => {
-  if (!LL.child) return;
-  if (RUNS.size) { LL.lastUse = Date.now(); return; }
-  if (Date.now() - LL.lastUse > LLAMA_IDLE_MS) llamaStop("空闲");
-}, 60e3).unref?.();
+if (PREFIX) {
+  if (LIVE) llamaReap();
+  setInterval(guarded("llama idle", () => {
+    if (!LL.child) return;
+    if (RUNS.size) { LL.lastUse = Date.now(); return; }
+    if (Date.now() - LL.lastUse > LLAMA_IDLE_MS) llamaStop("空闲");
+  }), 60e3).unref?.();
+}
 
 // ── 端侧模型下载：内置目录（llama.cpp 能跑的主流开源模型，Q4_K_M 量化，sha256 取自 HuggingFace LFS 记录），curl 断点续传 ──
 // 源：ms=1 的（Qwen 官方仓库）先走魔搭；都会试 HuggingFace 和 hf-mirror.com。超过 6B 的下载前提醒一句，不拦。
@@ -311,11 +453,12 @@ function modelFetch(e, urls) {
   if (cur && cur.phase !== "error") return;
   const dir = modelDir(), dst = path.join(dir, e.id + ".gguf"), part = dst + ".part";
   if (fs.existsSync(dst)) throw new Error(tz("已经有同名模型了"));
-  const job = { phase: "downloading", done: 0, total: e.bytes || 0, err: "", cancelled: false, child: null, url: e.url || "" };
-  MDL.set(e.id, job);
   // 半截文件只按文件名对上不够：同名换了链接（内容不同）还续传，就成了前半 A、后半 B 的拼接，GGUF 头照样过（审查 B25）。
   // 旁边记一笔来源（目录里的按 sha256，没有就按链接），对不上先删掉半截从头下
   const meta = part + ".src", src = e.sha256 ? "sha256:" + e.sha256 : "url:" + (e.url || urls[0] || "");
+  const job = { phase: "downloading", done: 0, total: e.bytes || 0, err: "", cancelled: false, child: null, url: e.url || "",
+    part, meta };   // 失败后「移除」要能把半截文件和来源标记一起删掉（0.6.9 审计 195-F.3）
+  MDL.set(e.id, job);
   let had = ""; try { had = fs.readFileSync(meta, "utf8"); } catch {}
   if (had !== src) { try { fs.rmSync(part, { force: true }); } catch {} }
   try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(meta, src); } catch {}
@@ -353,6 +496,8 @@ function modelFetch(e, urls) {
         try { fs.readSync(fd, head, 0, 4, 0); } finally { fs.closeSync(fd); }
         if (head.toString("latin1") !== "GGUF") { fs.rmSync(part, { force: true }); throw new Error(tz("下下来的不是 GGUF 模型文件（已删除）")); }
       }
+      // 校验那几秒里点了取消（界面答应了）：不发布（#134）
+      if (job.cancelled) throw new Error("cancelled");
       fs.renameSync(part, dst);
       try { fs.rmSync(meta, { force: true }); } catch {}
       MDL.delete(e.id);
@@ -393,9 +538,16 @@ function modelFromUrl(raw) {
 function modelCancel(id) {
   const j = MDL.get(id);
   if (!j) return;
-  if (j.phase === "error") return MDL.delete(id);
+  if (j.phase === "error") {
+    // 失败后点「移除」：半截 .part 和来源标记也删掉，别留下 GB 级残留（0.6.9 审计 195-F.3）
+    try { fs.rmSync(j.part, { force: true }); fs.rmSync(j.meta, { force: true }); } catch {}
+    MDL.delete(id);
+    return;
+  }
   j.cancelled = true;
   if (j.child) { try { killTree(j.child); } catch {} }
+  // 校验中取消：界面立刻收掉，别等整文件 sha256 跑完；读流会在下一个数据块看到 cancelled 后停（195-F.5）
+  if (j.phase === "verifying") { MDL.delete(id); try { fs.rmSync(j.part, { force: true }); } catch {} }
 }
 /** 删模型：只删模型目录里的 .gguf；正在用就先卸载 */
 function modelRemove(id) {
@@ -415,8 +567,10 @@ function installLocalSkill() {
     const src = fs.readFileSync(path.join(HERE, "web", "skills", "local-model-mode", "SKILL.md"), "utf8");
     let cur = null; try { cur = fs.readFileSync(LOCAL_SKILL_FILE, "utf8"); } catch {}
     if (cur === src || (cur != null && !cur.includes("cccodroid:managed"))) return;
+    const ucb = ucAppBegin();
     fs.mkdirSync(path.dirname(LOCAL_SKILL_FILE), { recursive: true });
     fs.writeFileSync(LOCAL_SKILL_FILE, src);
+    ucAppWrote([path.dirname(LOCAL_SKILL_FILE)], ucb);
     log("[local] 已装 local-model-mode 技能");
   } catch (e) { log(`[local] 技能没装上：${e.message}`); }
 }
@@ -425,7 +579,8 @@ if (PREFIX && LIVE) installLocalSkill();
 /** 把应用界面叫回前台。cccodroid 由 App 进程做（Shizuku 或通知）；开发端直接 priv am start */
 export function toFront(text) {
   if (PREFIX) return privCall({ op: "to_front", text }, 8000);
-  return new Promise((ok) => execFile("priv", ["am start --activity-reorder-to-front -n li.dsh.claudecli/.MainActivity"],
+  const pkg = process.env.CCAPP_PKG || "cc.codroid";
+  return new Promise((ok) => execFile("priv", [`am start --activity-reorder-to-front -n ${pkg}/.MainActivity`],
     { timeout: 8000, env: process.env }, (e) => ok(e ? { message: e.message.slice(0, 120) } : { via: "priv" })));
 }
 
@@ -435,7 +590,11 @@ export async function routeLocal(req, res, u, p) {
   if (req.method === "GET" && p === "/api/local") return sendJson(res, 200, llamaInfo());
   if (req.method === "POST" && p === "/api/local") {
     const b = JSON.parse((await readBody(req)) || "{}");
-    if (b.mode === "chat" || b.mode === "custom") { SETTINGS.localMode = b.mode; saveSettings(); }
+    if (b.mode === "chat" || b.mode === "custom") {
+      const prev = SETTINGS.localMode;
+      SETTINGS.localMode = b.mode;
+      if (!saveSettings()) { SETTINGS.localMode = prev; return sendJson(res, 500, { error: tz("设置写盘失败，模式没有切换") }); }
+    }
     if (b.stop) llamaStop("用户停止");
     return sendJson(res, 200, llamaInfo());
   }

@@ -31,6 +31,7 @@ const providers = await import("../gw/providers.mjs");
 const { SETTINGS } = await import("../gw/settings-store.mjs");
 const { CFG } = await import("../gw/config.mjs");
 const { RUNS } = await import("../gw/runs.mjs");
+const { fetchBridgeModels } = await import("../gw/bridge-config.mjs");
 const root = fs.mkdtempSync(path.join(process.env.CCAPP_WORKSPACE, "bridge-models-"));
 const target = path.join(home, ".local/share/ccr-bridge-kit");
 const registration = path.join(home, ".cccodroid/services/openai-bridge.json");
@@ -161,9 +162,20 @@ const listItem = async () => (await request(undefined, { pathname: "/api/compone
 function failed(result, code, status = 400) {
   assert.equal(result.status, status); assert.equal(result.body.ok, false);
   if (code) assert.equal(result.body.code, code);
-  assert.ok(["method", "INVALID_INPUT", "KEY_REQUIRED", "KEY_HOST_CHANGED", "RUNTIME_CONFLICT", "BUSY", "not_installed", "consent_required", "invalid_input", "invalid_endpoint", "unsupported_path", "invalid_key",
+  assert.ok(["method", "INVALID_INPUT", "KEY_REQUIRED", "KEY_HOST_CHANGED", "RUNTIME_CONFLICT", "BUSY", "not_installed", "consent_required", "invalid_input", "invalid_endpoint", "unsupported_path", "invalid_key", "invalid_provider",
     "MODELS_AUTH", "MODELS_FORBIDDEN", "MODELS_NOT_FOUND", "MODELS_RATE_LIMIT", "MODELS_TIMEOUT", "MODELS_NETWORK", "MODELS_INVALID_RESPONSE", "MODELS_TOO_LARGE", "MODELS_REDIRECT", "MODELS_FAILED"].includes(result.body.code), "只能返回静态白名单错误码");
   assert.equal("models" in result.body, false); assert.equal("apiKey" in result.body, false);
+}
+// 上游错误按类别映射状态码，外部客户端才能按码退避（0.6.9 审计 196 上游.8）
+function upstreamStatus(code) {
+  return ["BUSY", "RUNTIME_CONFLICT", "not_installed"].includes(code) ? 409
+    : code === "MODELS_RATE_LIMIT" ? 429
+    : code === "MODELS_TIMEOUT" ? 504
+    : ["MODELS_NETWORK", "MODELS_FAILED"].includes(code) ? 502
+    : code === "MODELS_AUTH" ? 401
+    : code === "MODELS_FORBIDDEN" ? 403
+    : code === "MODELS_NOT_FOUND" ? 404
+    : 400;
 }
 function success(result, models = protocol().models, truncated = false) {
   assert.equal(result.status, 200); assert.deepEqual(result.body, { ok: true, models, truncated });
@@ -202,8 +214,8 @@ test("models 仅允许 POST，其余 method 不读取 body 或执行组件", asy
   assert.deepEqual(calls(), []);
 });
 
-test("请求字段白名单仅 endpoint/apiKey/consent，拒绝脚本、路径、模型或旧Key注入", async () => {
-  for (const field of ["model", "dir", "port", "command", "args", "env", "component", "modelsUrl", "provider", "oldKey", "keepKey", "__proto__", "constructor"])
+test("请求字段白名单仅 endpoint/apiKey/provider/consent，拒绝脚本、路径、模型或旧Key注入", async () => {
+  for (const field of ["model", "dir", "port", "command", "args", "env", "component", "modelsUrl", "oldKey", "keepKey", "__proto__", "constructor"])
     failed(await request({ ...input(), [field]: "fixture-forbidden-value" }));
   for (const value of [null, [], "input", 1, true]) failed(await request(value));
   assert.deepEqual(calls(), []);
@@ -236,6 +248,31 @@ test("固定 gui-models 命令与 Key 只经 stdin；不带 consent，不转发 
   assert.deepEqual(snapshot(), before, "获取模型不得保存、启动、切换 provider 或修改既有配置");
 });
 
+test("provider 只标识当前编辑的 API，一次 stdin 查询且不预检或 fanout", async () => {
+  const before = snapshot();
+  success(await request(input({ provider: "relay-2", apiKey: "" })));
+  success(await request(input({ provider: "new-source" })));
+  assert.deepEqual(calls().map(call => call.input), [
+    { endpoint: normalizedEndpoint, apiKey: "", provider: "relay-2" },
+    { endpoint: normalizedEndpoint, apiKey: upstreamSecret, provider: "new-source" },
+  ]);
+  assert.deepEqual(calls().map(call => call.args), [["gui-models"], ["gui-models"]]);
+  assert.deepEqual(snapshot(), before);
+});
+
+test("models finally在成功与验证失败时均清空新输入Key引用", async () => {
+  const body = input({ provider: "relay-2" }); await fetchBridgeModels(body); assert.equal(body.apiKey, "");
+  const invalid = input({ provider: "bad/name" }); await assert.rejects(fetchBridgeModels(invalid)); assert.equal(invalid.apiKey, "");
+  control({ mode: "error", code: "MODELS_AUTH" });
+  const failed = input({ provider: "relay" }); await assert.rejects(fetchBridgeModels(failed)); assert.equal(failed.apiKey, "");
+});
+
+test("provider 名称必须满足契约，拒绝时不执行任何组件", async () => {
+  for (const provider of [null, 1, [], {}, "", "Relay", "relay/x", "a".repeat(33), "relay,raw", "relay\n"])
+    failed(await request(input({ provider })), "invalid_provider");
+  assert.deepEqual(calls(), []);
+});
+
 test("已有桥 provider 正在会话中也只读模型，不触碰 RUNS、不启动桥或切换会话", async () => {
   const run = { provider: fixtureProvider, ended: false, child: null, fixtureOnly: true };
   RUNS.set("bridge-models-active-fixture", run);
@@ -263,7 +300,7 @@ test("App 只调用组件，成功和失败均不得自己 fetch/http/https/sock
   try {
     success(await request());
     control({ mode: "error", code: "MODELS_NETWORK", message: upstreamSecret });
-    failed(await request(), "MODELS_NETWORK");
+    failed(await request(), "MODELS_NETWORK", 502);
     assert.deepEqual(attempts, []); assert.deepEqual(snapshot(), before); assert.equal(launched.length, 2);
     assert.deepEqual(calls().map((call) => call.args), [["gui-models"], ["gui-models"]]);
   } finally { for (const hook of hooks) hook.mock.restore(); syncBuiltinESMExports(); }
@@ -304,6 +341,15 @@ test("响应只投影 id 与 truncated，不透传组件额外字段或假Key", 
   const result = await request();
   if (result.status === 200) success(result, [{ id: "fixture-model" }]);
   else failed(result, "MODELS_INVALID_RESPONSE");
+});
+
+test("模型窗口只投影合法context_window，其他远端内容不透传、不把输出上限当窗口", async () => {
+  const models = [{ id: "large", context_window: 1048576, apiKey: upstreamSecret },
+    { id: "unknown", max_tokens: 32000 }, { id: "bad-string", context_window: "1000000" },
+    { id: "bad-negative", context_window: -1 }, { id: "bad-fraction", context_window: 1234.5 },
+    { id: "bad-huge", context_window: 16777217 }];
+  control({ reply: protocol({ models }) });
+  success(await request(), [{ id: "large", context_window: 1048576 }, ...models.slice(1).map((m) => ({ id: m.id }))]);
 });
 
 test("恶意组件把本次 API Key 伪装成合法 model id 时不得回显到 HTTP", async () => {
@@ -364,9 +410,9 @@ test("模型输出上限是 128KiB 而非配置的 16KiB，超一字节立即拒
 test("组件失败只接受静态 MODELS_* 白名单，未知码/任意异常不得回显或冒充成功", async () => {
   const before = snapshot();
   for (const code of ["MODELS_AUTH", "MODELS_FORBIDDEN", "MODELS_NOT_FOUND", "MODELS_RATE_LIMIT", "MODELS_TIMEOUT", "MODELS_NETWORK", "MODELS_INVALID_RESPONSE", "MODELS_TOO_LARGE", "MODELS_REDIRECT", "MODELS_FAILED", "INVALID_INPUT", "KEY_REQUIRED", "KEY_HOST_CHANGED", "RUNTIME_CONFLICT", "BUSY"])
-    { control({ mode: "error", code, message: upstreamSecret + " " + home }); failed(await request(), code, ["RUNTIME_CONFLICT", "BUSY"].includes(code) ? 409 : 400); }
+    { control({ mode: "error", code, message: upstreamSecret + " " + home }); failed(await request(), code, upstreamStatus(code)); }
   for (const code of ["EVIL_" + upstreamSecret, "MODELS_" + upstreamSecret, "MODELS_NOT_A_REAL_CODE", "component_spawn", "__proto__", "constructor"])
-    { control({ mode: "error", code, message: oldSecret }); failed(await request(), "MODELS_FAILED"); }
+    { control({ mode: "error", code, message: oldSecret }); failed(await request(), "MODELS_FAILED", 502); }
   assert.deepEqual(snapshot(), before);
 });
 
@@ -374,9 +420,9 @@ test("stderr 的已知错误码也必须有正确 schema/id，其他包一律静
   const error = { code: "MODELS_AUTH", message: upstreamSecret + " " + home };
   for (const reply of [{ schema: "1", id: "openai-bridge", error }, { schema: 2, id: "openai-bridge", error },
     { schema: 1, id: "wrong-bridge", error }, { schema: 1, id: "openai-bridge", error: { code: { value: "MODELS_AUTH" } } }]) {
-    control({ mode: "stderr-raw", raw: JSON.stringify(reply) }); failed(await request(), "MODELS_FAILED");
+    control({ mode: "stderr-raw", raw: JSON.stringify(reply) }); failed(await request(), "MODELS_FAILED", 502);
   }
-  control({ mode: "stderr-raw", raw: upstreamSecret }); failed(await request(), "MODELS_FAILED");
+  control({ mode: "stderr-raw", raw: upstreamSecret }); failed(await request(), "MODELS_FAILED", 502);
 });
 
 test("超时终止短命 gui-models；错误静态、配置不变，finished 后可再次获取", async (t) => {
@@ -386,8 +432,9 @@ test("超时终止短命 gui-models；错误静态、配置不变，finished 后
     return schedule(fn, ms, ...args);
   });
   control({ mode: "hang" });
-  failed(await request(), "MODELS_TIMEOUT");
+  failed(await request(), "MODELS_TIMEOUT", 504);
   assert.equal(scheduled.length, 1, "必须确实走生产超时计时器而非 fixture 自行退出");
+  await until(() => fs.existsSync(stoppedFile), "超时必须终止组件，不只是提前返回HTTP");   // 组件收到信号后才写这个文件，和 HTTP 返回有先后
   assert.equal(fs.readFileSync(stoppedFile, "utf8"), "stopped", "超时必须终止组件，不只是提前返回HTTP");
   const pid = calls()[0].pid;
   await until(() => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; } }, "超时返回后短命组件仍存活");
@@ -411,7 +458,7 @@ for (const mode of ["ok", "error"]) test(`fetching-models ${mode} 期间与重�
     assert.equal(calls().length, 1, "占槽期间绝不能启动第二个组件命令");
   } finally { fs.writeFileSync(releaseFile, "release"); await pending; }
   const result = await pending;
-  if (mode === "ok") success(result); else failed(result, "MODELS_NETWORK");
+  if (mode === "ok") success(result); else failed(result, "MODELS_NETWORK", 502);
   assert.deepEqual(snapshot(), before);
   assert.equal((await listItem()).progress, null);
   control({ mode: "ok" }); success(await request());
@@ -438,7 +485,7 @@ test("config POST 主动抢占 fetch：models 静态失败，helper close 后才
     const configured = await request({ ...input(), model: "new-model" }, { pathname: configPath });
     const cancelled = await pending;
     assert.ok(performance.now() - started < 2000, "配置必须主动取消在途 helper 并在2秒内接手，不能等15秒网络超时");
-    failed(cancelled, "MODELS_FAILED");
+    failed(cancelled, "MODELS_FAILED", 502);
     assert.equal(configured.status, 409); assert.equal(configured.body.code, "RUNTIME_CONFLICT", "应执行配置 fixture，不能因在途 fetch 返回 BUSY");
     assert.equal(childClosed, true); assert.equal(fs.readFileSync(stoppedFile, "utf8"), "stopped");
     assert.deepEqual(calls().map((call) => call.args), [["gui-models"], ["gui-status"], ["gui-configure"]]);

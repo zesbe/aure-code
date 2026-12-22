@@ -40,61 +40,72 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { CFG, PATHS, PREFIX, log } from "./gw/config.mjs";
+import { CFG, PATHS, PREFIX, log, reqLang } from "./gw/config.mjs";
 import { SETTINGS, routeSettings, saveSettings } from "./gw/settings.mjs";
 import { API_KEY, PROVIDER, routeProviders } from "./gw/providers.mjs";
 import { fetchModels, normEffort, routeModels } from "./gw/models.mjs";
 import { listSessions, routeSessions } from "./gw/sessions.mjs";
 import { bridgeProc, killTree, reapOrphans, routeClaude } from "./gw/claude.mjs";
-import { expireTrash } from "./gw/sessionops.mjs";
+import { expireTrash, recoverTrash } from "./gw/sessionops.mjs";
 import { routeCaps, builtinCommands } from "./gw/caps.mjs";
 import { NEXT, sendJson, serveStatic } from "./gw/http.mjs";
 import { UPLOAD_DIR, routeFiles } from "./gw/files.mjs";
+import { warmManagedBridge } from "./gw/managed-bridge.mjs";
 import { routePreview } from "./gw/preview.mjs";
 import { startStreamFix } from "./gw/streamfix.mjs";
 import { TERMS, routeTerminal } from "./gw/terminal.mjs";
 import { routeGit } from "./gw/git.mjs";
-import { routeComponents } from "./gw/components.mjs";
+import { compRecover, routeComponents } from "./gw/components.mjs";
 import { routeModules } from "./gw/modules.mjs";
 import { cleanOrphans, routeOrphans } from "./gw/orphans.mjs";
 import { customRefresh, routeCustom } from "./gw/custom.mjs";
 import { routeBus } from "./gw/bus.mjs";
-import { routeQueue } from "./gw/queue.mjs";
+import { recoverRunMark, routeQueue } from "./gw/queue.mjs";
+import { sweepTemps } from "./gw/statefile.mjs";
 import { routeLogin } from "./gw/login.mjs";
 import { routeRun } from "./gw/run.mjs";
 import { routeOffice } from "./gw/office.mjs";
+import { routePdfTools } from "./gw/pdf-tools.mjs";
 import { routeLocal } from "./gw/local.mjs";
 import { routeUsage } from "./gw/usage.mjs";
 import { routeDevside } from "./gw/devside.mjs";
 import { routeFeedback } from "./gw/feedback.mjs";
-import { routeExtensions } from "./gw/extensions.mjs";
+import { ensureSessionRetention, migrateHookPause, routeExtensions } from "./gw/extensions.mjs";
 import { routeNotices } from "./gw/notices.mjs";
 import { routeReconcile } from "./gw/reconcile.mjs";
-import { routeProjects } from "./gw/projects.mjs";
+import { PROJECTS, routeProjects } from "./gw/projects.mjs";
 import { routeBookmarks } from "./gw/bookmarks.mjs";
 import { routeFonts } from "./gw/fonts.mjs";
 import { commandRoutes } from "./gw/commands.mjs";
 import { routeUi } from "./gw/uistore.mjs";
-import { routeSched } from "./gw/sched.mjs";
+import { routeSched, startSched } from "./gw/sched.mjs";
 import { routeSessModel } from "./gw/sessmodel.mjs";
 import { routeLineage } from "./gw/lineage.mjs";
 import { routeMerge } from "./gw/merge.mjs";
 import { routeProfile } from "./gw/profile.mjs";
 import { routeBackfill } from "./gw/backfill.mjs";
 import { routeArchive } from "./gw/archive.mjs";
-import { COOKIE, SESSION, UI_HOST, cookieHostOk, denyLog, denyReason, localAddr, proof, tokenOk } from "./gw/access.mjs";
+import { guarded, installCrashGuard, runShutdown } from "./gw/crashguard.mjs";
+import { RUNS, isGatewayReady, markGatewayReady } from "./gw/runs.mjs";
+import { syncGitSafe } from "./gw/gitsafe.mjs";
+import { routeArc } from "./gw/archiver.mjs";
+import { routeStorage, startAutoClean } from "./gw/storage.mjs";
+import { COOKIE, SESSION, UI_HOST, cookieHostOk, denyLog, denyReason, localAddr, proofFor, tokenOk } from "./gw/access.mjs";
 import { startWorkIsland, stopWorkIslandSync } from "./gw/work-island.mjs";
 
 // 各模块的路由函数，按原来分支的先后排；返回 NEXT 表示不归它管
-const ROUTES = [routeClaude, routeFeedback, routeUsage, routeCaps, routeProviders, routeSettings, routeProjects, routeBookmarks, routeFonts, commandRoutes(builtinCommands), routeUi, routeSched, routeSessModel, routeBackfill, routeMerge, routeProfile, routeLineage, routeArchive, routeSessions, routeExtensions, routeModels, routeTerminal, routeComponents, routeModules, routeOrphans, routeCustom, routeGit, routeLocal, routeOffice, routeFiles, routePreview, routeBus, routeQueue, routeDevside, routeLogin, routeRun, routeNotices, routeReconcile];
+const ROUTES = [routeClaude, routeFeedback, routeUsage, routeCaps, routeProviders, routeSettings, routeProjects, routeBookmarks, routeFonts, commandRoutes(builtinCommands), routeUi, routeSched, routeSessModel, routeBackfill, routeMerge, routeProfile, routeLineage, routeArchive, routeSessions, routeExtensions, routeModels, routeTerminal, routeComponents, routeModules, routeOrphans, routeStorage, routeCustom, routeGit, routeLocal, routeOffice, routePdfTools, routeArc, routeFiles, routePreview, routeBus, routeQueue, routeDevside, routeLogin, routeRun, routeNotices, routeReconcile];
 
 // ── 路由 ──────────────────────────────────────────────────────────────
 const server = http.createServer(async (req, res) => {
   // 请求目标畸形（如 "//["）时 new URL 会抛；这一步在鉴权之前，不兜住的话本机任何应用发一个请求就能让网关退出
   let u;
   try {
-    if (!String(req.url || "").startsWith("/")) throw new Error("bad target");
-    u = new URL(req.url, `http://127.0.0.1:${CFG.port}`);
+    const raw = String(req.url || ""), base = new URL(`http://127.0.0.1:${CFG.port}`);
+    // 协议相对目标（含被 WHATWG 当作反斜杠分隔的变体）会替换 authority，绝不能当本站路径路由。
+    if (!raw.startsWith("/") || raw.startsWith("//")) throw new Error("bad target");
+    u = new URL(raw, base);
+    if (u.origin !== base.origin) throw new Error("bad target");
   } catch {
     req.resume();
     return sendJson(res, 400, { error: "bad request" });
@@ -116,45 +127,44 @@ const server = http.createServer(async (req, res) => {
   if (req.socket && req.ccAuthed) req.socket.__cc = 1;      // 带凭据过了鉴权：连接槽快满时不挤它（见 guardSlots）；/ 这类不要凭据的页面不算
   // App 核身份用（见 access.mjs 的 proof）：不要令牌，回的东西没有令牌算不出来
   if (req.method === "GET" && p === "/__proof") {
-    const r = proof(u.searchParams.get("n"), localAddr(req));
+    const r = proofFor(u, localAddr(req));
     if (!r) return sendJson(res, 400, { error: "bad nonce" });
     res.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" });
     return res.end(r);
   }
-  // 宿主 WebView 首次加载首页时带 ?t=令牌：种 Cookie，之后同源请求自动带上
-  // cccodroid 里只在界面专用地址上种（见 access.mjs 的 UI_HOST）；App 现在直接用 CookieManager 种，这条留给开发端
-  if (req.method === "GET" && (p === "/" || p === "/index.html") && cookieHostOk(req) && tokenOk(u.searchParams.get("t") || "")) {
+  // 开发端首次加载首页时可带 ?t=令牌种 Cookie；生产 App 已在核身份后直接写 CookieManager，关闭 URL 令牌入口。
+  if (!PREFIX && req.method === "GET" && (p === "/" || p === "/index.html") && cookieHostOk(req) && tokenOk(u.searchParams.get("t") || "")) {
     res.setHeader("Set-Cookie", `${COOKIE}=${SESSION}; Path=/; HttpOnly; SameSite=Strict`);
   }
+
+  // 界面请求都带 X-CC-Lang，但以前只有 /api/reconcile、/api/issue-draft 和带 message 的错误响应会读它：
+  // 普通聊天、会话列表从不更新，LAST_LANG 会一直是进程启动时的 "zh"；英文 / 西语界面下自动起名、
+  // 建档提示、后台通知也跟着按中文走（#211）。只有带凭据并通过来源校验的请求才能更新；公共静态/未知路径不能改全局语言。
+  if (req.ccAuthed) reqLang(req);
 
   try {
     for (const r of ROUTES) if ((await r(req, res, u, p)) !== NEXT) return;
 
-    if (req.method === "GET") return serveStatic(req, res, p);
+    // HEAD 和 GET 同一条静态分发：头一样（含 content-length），Node 对 HEAD 自动不发正文（195-C.19 后半 / 196）
+    if (req.method === "GET" || req.method === "HEAD") return serveStatic(req, res, p);
 
     return sendJson(res, 404, { error: "not found" });
   } catch (e) {
     log(`请求处理异常 ${p}: ${e.stack || e.message}`);
-    if (!res.headersSent) sendJson(res, 500, { error: String(e.message || e) });
+    const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    if (!res.headersSent) sendJson(res, status, { error: String(e.message || e) });
     else res.end();
   }
 });
 
-// 最后一道兜底：哪个异步分支漏了 catch，记一笔日志，别让整个网关退出。
-// 不接 uncaughtException：孤儿网关往断掉的 stdout 写日志时靠 EPIPE 异常退出，接住了它就死不掉
-process.on("unhandledRejection", (e) => log(`未处理的 Promise 拒绝: ${(e && e.stack) || e}`));
+// 最后一道兜底：漏了 catch 的异常 / Promise 拒绝记一笔日志，别让整个网关退出；stdout 断了（孤儿网关）照旧退出（gw/crashguard.mjs）
+installCrashGuard();
 
 // ── 启动 ──────────────────────────────────────────────────────────────
 try { fs.mkdirSync(CFG.workspace, { recursive: true }); } catch {}
-// /sdcard 上的文件属主是系统（media_rw），git 会以 "dubious ownership" 拒绝操作那里的仓库。
-// 只对前缀布局（cccodroid 自己的 HOME）做，不碰别人的 git 配置。
-if (PREFIX) {
-  try {
-    const gc = path.join(CFG.home, ".gitconfig");
-    const cur = fs.existsSync(gc) ? fs.readFileSync(gc, "utf8") : "";
-    if (!/directory\s*=\s*\*/.test(cur)) fs.appendFileSync(gc, "[safe]\n\tdirectory = *\n");
-  } catch {}
-}
+// git 的 safe.directory：只信任登记过的项目目录（共享存储上的仓库属主是系统，不列就被 git 拒绝）；
+// 以前一律 * —— 别的应用在共享存储放个恶意仓库就能借 git 执行命令（0.6.9 审计 P1-10，见 gw/gitsafe.mjs）
+syncGitSafe(PROJECTS.map((p) => p.path));
 try { fs.mkdirSync(CFG.home, { recursive: true }); } catch {}
 try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); } catch {}
 startStreamFix();
@@ -184,9 +194,24 @@ function guardSlots(srv) {
 guardSlots(server); guardSlots(uiServer);
 // 主地址被占（EADDRINUSE 之类）：记一笔再退出，GatewayService 会重拉；以前没挂监听，直接抛成未捕获异常、日志里什么都没有（审查 v0513b 低-9）
 server.on("error", (e) => { log(`⚠️ 主地址 127.0.0.1:${CFG.port} 监听失败：${e.code || e.message}，退出等重拉`); setTimeout(() => process.exit(1), 200); });
-uiServer.listen(CFG.port, UI_HOST);
 server.listen(CFG.port, "127.0.0.1", () => {
-  log(`claude-apk 网关 v3 已启动  http://127.0.0.1:${CFG.port}`);
+  markGatewayReady();
+  startSched();
+  // 上一任留下的运行标记：等所有模块都求值完再收（放在 queue.mjs 顶层会撞循环引用——sessionops 的 SID_RE 还没初始化，带会话的排队消息一恢复网关就崩，11-02 群友日志）。
+  // 端口拿到了才收：以前在 listen 之前，旧网关还在跑时重复拉起的这个先改了它的恢复记录，再因 EADDRINUSE 退出（0.6.9 审计 195-T.2）。
+  // 'listening' 先于任何连接派发，界面的第一个请求照样看得到恢复出来的队列
+  // 先修好回收站搬到一半的记录，免得队列把它当成已丢失；队列恢复后再重放回收通知。
+  try { recoverTrash({ hooks: false }); } catch (e) { log("恢复回收站文件失败：" + e.message); }
+  try { recoverRunMark(); } catch (e) { log("恢复上次的运行标记失败：" + (e.stack || e.message)); }
+  try { recoverTrash(); } catch (e) { log("恢复回收站状态失败：" + e.message); }
+  // 组件安装中途被杀留下的 installing 记录 / .old 备份 / 半搬移文件：启动时回滚或收口（组件安装报告 §2）
+  compRecover().catch((e) => log("组件安装中断恢复失败：" + (e.stack || e.message)));
+  // 界面地址也放到恢复之后：别让界面在队列恢复前先连进来。
+  // App 探测到这台设备上 127.0.0.2 不通、界面改走 127.0.0.1 时（access.mjs 的 UI_HOST），主地址就是界面地址，不再另听一份
+  if (UI_HOST !== "127.0.0.1") uiServer.listen(CFG.port, UI_HOST);
+  else log("⚠️ 这台设备上 127.0.0.2 连不通，界面改走 127.0.0.1（应用启动时探测，见 Env.checkHost）");
+  // 浏览器直接开这个地址只拿得到静态页，/api 按来源校验一律 403；界面要从应用里开（0.6.9 审计 195-G.6）
+  log(`claude-apk 网关 v3 已启动  http://127.0.0.1:${CFG.port}（界面请从 cccodroid 应用里打开）`);
   log(`  运行时 ${CFG.runtime}`);
   log(`  工作区 ${CFG.workspace}`);
   log(`  前端   ${PATHS.web}  存在=${fs.existsSync(PATHS.web)}`);
@@ -202,10 +227,22 @@ server.listen(CFG.port, "127.0.0.1", () => {
   }
   log(`  历史会话 ${listSessions(500).length} 个`);
   try { reapOrphans(); } catch (e) { log("孤儿进程清理失败: " + e.message); }
+  // 上次被结束时留下的隐藏临时文件（原子写换名前、导入没导完、上传没传完）：清掉一小时前的（FIND-016）
+  try { const n = sweepTemps([CFG.home, UPLOAD_DIR]); if (n) log(`清掉 ${n} 个上次留下的临时文件`); } catch (e) { log("临时文件清理失败: " + e.message); }
   try { expireTrash(); } catch (e) { log("回收站清理失败: " + e.message); }
+  // 只在启动时清一次的话，长期不重启的应用里过期回收站永远不清（195-A.9）；每天一次，unref 不拦着退出
+  setInterval(guarded("回收站清理", expireTrash), 24 * 3600e3).unref();
   try { customRefresh(); } catch (e) { log("自定义组件入口重写失败: " + e.message); }
   try { cleanOrphans(); } catch (e) { log("旧工具包残留清理失败: " + e.message); }
   try { startWorkIsland(); } catch (e) { log("工作岛启动失败: " + e.message); }
+  migrateHookPause().catch((e) => log("转换 hooks 暂停失败: " + e.message));
+  ensureSessionRetention().catch((e) => log("补会话保留期失败: " + e.message));
+  try { startAutoClean(); } catch (e) { log("存储自动清理启动失败: " + e.message); }
+  // 托管桥（OpenAI 兼容端点）是应用的子进程：应用升级/被系统清掉时桥跟着没了，以前要等下一句消息才冷启动。
+  // 启动后台预热一次，不阻塞网关；尊重停用状态，只恢复上个进程周期留下的故障锁。
+  setTimeout(() => {
+    warmManagedBridge().then((ok) => { if (ok) log("托管桥已预热"); }).catch(() => {});
+  }, 3000).unref();
 });
 
 // 启动后校验一次模型名：不在清单里就落到默认。
@@ -216,8 +253,14 @@ setTimeout(async () => {
     if (PROVIDER.nativeModels) return;
     // 清单要拉几秒：这期间用户切了厂商或选了别的型号，结果就作废（不能拿 A 家清单改 B 家的型号，审查 B27）
     const P0 = PROVIDER, m0 = SETTINGS.model;
-    const ms = await fetchModels(true, P0);
+    const r = await fetchModels(true, P0, { withSource: true });
     if (PROVIDER !== P0 || PROVIDER.id !== P0.id || SETTINGS.model !== m0) return;
+    // 网络失败 / 静态兜底清单不能当成上游事实，更不能据此改写并保存用户选过的模型。
+    if (r.source !== "remote" && r.source !== "inline" && r.source !== "local") {
+      log(`模型校验跳过：[${P0.id}] 本次没拿到真实清单（来源 ${r.source}），保持用户设置不变`);
+      return;
+    }
+    const ms = r.list;
     if (!ms.length || !SETTINGS.model) return;
     if (!ms.some((m) => m.id === SETTINGS.model)) {
       const old = SETTINGS.model;
@@ -230,5 +273,17 @@ setTimeout(async () => {
 }, 2500);
 
 // 工作岛的收起放最后：它要同步调 am（最多 3 秒），App 等 5 秒就强杀，先把 claude 和终端收了
-process.on("SIGTERM", () => { for (const t of TERMS.values()) if (t.alive) killTree(t.child); try { bridgeProc?.kill(); } catch {} try { stopWorkIslandSync(); } catch {} process.exit(0); });
-process.on("SIGINT", () => { try { bridgeProc?.kill(); } catch {} try { stopWorkIslandSync(); } catch {} process.exit(0); });
+// 正在跑的 claude 一并带走（整个进程组）：以前只收终端，claude 成了孤儿继续写文件、继续计费（0.6.9 审计 P1-3）。
+// 中断记录（run mark）是随时落盘的，重启后照常给「继续」卡
+const shutdown = (sig) => {
+  // listen 之前的重复实例没有任何自己的运行/终端可清理；共享文件和 WorkIsland 都属于仍活着的实例。
+  if (!isGatewayReady()) { process.exit(0); return; }
+  for (const r of RUNS.values()) if (r.child && !r.ended) { try { killTree(r.child); } catch {} }
+  if (sig === "SIGTERM") for (const t of TERMS.values()) if (t.alive) { try { killTree(t.child); } catch {} }
+  try { bridgeProc?.kill(); } catch {}
+  runShutdown();
+  try { stopWorkIslandSync(); } catch {}
+  process.exit(0);
+};
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

@@ -33,9 +33,10 @@ const die = (s) => { console.log("✗ " + s); process.exit(1); };
 const { PREFIX, HOME, CCAPP_BIN } = process.env;
 if (!PREFIX || !CCAPP_BIN) die("要在 cccodroid 的终端里跑（没有 PREFIX / CCAPP_BIN）");
 const APP = path.dirname(CCAPP_BIN);
-const ENOSYS = path.join(APP, "lib", "seccomp-enosys-run");
+const NL = process.env.CCAPP_NATIVE_LIB || "/nonexistent";
+const ENOSYS = process.env.CCAPP_ENOSYS_RUN || path.join(NL, "libccenosysrun.so");
 const LD = process.env.CCAPP_LD || path.join(PREFIX, "glibc/lib/ld-linux-aarch64.so.1");
-const PRELOAD = process.env.CCAPP_GLIBC_PRELOAD || process.env.CCAPP_CLAUDE_PRELOAD || path.join(APP, "lib/seccomp-enosys.so");
+const PRELOAD = process.env.CCAPP_GLIBC_PRELOAD || process.env.CCAPP_CLAUDE_PRELOAD || path.join(NL, "libccenosys.so");
 for (const f of [ENOSYS, path.join(APP, "scripts/install-claude.mjs")]) if (!fs.existsSync(f)) die("找不到 " + f + "（App 太旧？）");
 
 // aarch64 上较新的系统调用号 → 名字。KNOWN 是已知会被拦、但 claude（Bun）遇到 ENOSYS 会自己退回老调用的
@@ -59,11 +60,14 @@ const PORT = /^\d{1,5}$/.test(process.env.CCAPP_PORT || "") ? process.env.CCAPP_
 // App / 工具包版本：问本机网关（终端里有它的令牌文件）
 async function appInfo() {
   try {
-    const tok = fs.readFileSync(process.env.CCAPP_TOKEN_FILE, "utf8").trim(), mac = (s) => crypto.createHmac("sha256", tok).update(s).digest("hex");
+    // claudeEnv() 为防泄漏会删掉 CCAPP_TOKEN_FILE，应用内终端里跑这个脚本时变量不存在；
+    // 令牌就在 home 的固定位置（和 cc-archive.mjs 一样直接读），否则这里整段失败、结果里没有 App 版本
+    const tf = process.env.CCAPP_TOKEN_FILE || path.join(HOME || os.homedir(), ".gateway-token");
+    const tok = fs.readFileSync(tf, "utf8").trim(), mac = (s) => crypto.createHmac("sha256", tok).update(s).digest("hex");
     // 不发令牌原文（审查 10-30 第九份 高2）：先核身份（端口上可能是网关没起来时抢占的应用），再按 sig2 一次一签
     const n = crypto.randomBytes(16).toString("hex");
-    const [boot, pm] = (await (await fetch(`http://127.0.0.1:${PORT}/__proof?n=${n}`, { signal: AbortSignal.timeout(8000) })).text()).trim().split(" ");
-    if (!/^[0-9a-f]{32}$/.test(boot || "") || pm !== mac(`proof:${n}:${boot}:127.0.0.1`)) throw new Error("not the gateway");
+    const [boot, pm] = (await (await fetch(`http://127.0.0.1:${PORT}/__proof?for=tool&n=${n}`, { signal: AbortSignal.timeout(8000) })).text()).trim().split(" ");
+    if (!/^[0-9a-f]{32}$/.test(boot || "") || pm !== mac(`tproof:${n}:${boot}:127.0.0.1`)) throw new Error("not the gateway");
     const sig = (p) => { const ts = Date.now(), r = crypto.randomBytes(16).toString("hex"); return { "X-CC-Sig": `${ts}.${r}.${mac(`sig2:${boot}:127.0.0.1:GET:${ts}:${r}:${crypto.createHash("sha256").update("").digest("hex")}:${p}`)}` }; };
     const r = await fetch(`http://127.0.0.1:${PORT}/api/app/upd_status`, { headers: sig("/api/app/upd_status"), signal: AbortSignal.timeout(8000) });
     const j = await r.json(), it = (id) => (j.items || []).find((x) => x.id === id)?.current || "";
@@ -84,7 +88,8 @@ const installed = path.join(HOME, ".local/share/cccodroid/claude");
 let VER = "", BIN = "", npmOnly = false;
 if (GIVEN) {
   BIN = path.resolve(GIVEN);
-  VER = /\d+\.\d+\.\d+/.exec(spawnSync(LD, ["--library-path", path.join(PREFIX, "glibc/lib"), BIN, "--version"], { encoding: "utf8", env: { ...process.env, LD_PRELOAD: "" } }).stdout || "")?.[0] || "";
+  // 和 run() 一样套 seccomp 垫片：Android 14 上直接跑 glibc 程序会被拦成 SIGSYS，版本号就报不出来
+  VER = /\d+\.\d+\.\d+/.exec(spawnSync(ENOSYS, ["-v", "-f", LD, "--library-path", path.join(PREFIX, "glibc/lib"), "--preload", PRELOAD, BIN, "--version"], { encoding: "utf8", env: { ...process.env, LD_PRELOAD: "" } }).stdout || "")?.[0] || "";
   if (!VER) die(`${BIN} 报不出版本号`);
   say(`\n── 直接验 ${BIN}（${VER}）`);
 }

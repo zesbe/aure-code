@@ -13,6 +13,16 @@ const CHUNK = 1 << 20;
 /** 逐行回调 fn(line, i)，返回 false 就停。最后一行没有换行符也照交；行号和 split("\n") 的一致 */
 // 单行上限：内存只跟最长的一行有关，这里给最长的一行也封个顶（没有换行的超大文件别整个读进来，审查 v0513b 低-5）
 const LINE_MAX = 256 << 20;
+/** 写满为止：fs.writeSync 写进一部分后再出错（比如满盘）会返回不足的正数而不是抛错，只写一次会把半截当成写完（#150-1）。
+ *  剩下的再写一次，真出错就在那一次抛出来 */
+export function writeAll(fd, b, pos) {
+  for (let off = 0; off < b.length; ) {
+    const k = pos == null ? fs.writeSync(fd, b, off, b.length - off) : fs.writeSync(fd, b, off, b.length - off, pos + off);
+    if (!(k > 0)) throw Object.assign(new Error("short write"), { code: "EIO" });
+    off += k;
+  }
+}
+
 export function forEachLine(file, fn) {
   const fd = fs.openSync(file, "r");
   try {
@@ -34,26 +44,41 @@ export function forEachLine(file, fn) {
   } finally { fs.closeSync(fd); }
 }
 
-/** 攒着写：write(line) 自动补换行，close() 落盘。整份不进内存 */
+/** 攒着写：write(line) 自动补换行，close() 落盘（fsync 后关）。整份不进内存。
+ *  写盘出过一次错，这个写手就作废（BUG-P02）：之后的 write / close 都抛同一个错。
+ *  以前失败的那一批还留在缓冲里，上层要是吞了这次异常接着 write，下一次 flush 会把它连同新行再写一遍（重复行），
+ *  短写之后再出错时前半截已经落盘，文件里就是半行坏 JSON —— 然后 close 成功、换名发布 */
 export function lineWriter(file) {
-  const fd = fs.openSync(file, "w", 0o600);      // 会话记录只给自己读（分叉出来的以前跟着 umask 是 0644，审查 v0513b 低-10）
-  let parts = [], len = 0;
-  const flush = () => { if (len) { fs.writeSync(fd, Buffer.concat(parts, len)); parts = []; len = 0; } };
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0), 0o600);      // 会话记录只给自己读（分叉出来的以前跟着 umask 是 0644，审查 v0513b 低-10）
+  let parts = [], len = 0, err = null, closed = false;
+  const flush = () => {
+    if (err) throw err;
+    if (!len) return;
+    const b = Buffer.concat(parts, len); parts = []; len = 0;
+    try { writeAll(fd, b); } catch (e) { err = e; throw e; }
+  };
   return {
-    write(line) { const b = Buffer.from(line + "\n", "utf8"); parts.push(b); len += b.length; if (len >= CHUNK) flush(); },
-    close() { try { flush(); } finally { fs.closeSync(fd); } },
+    write(line) { if (err) throw err; const b = Buffer.from(line + "\n", "utf8"); parts.push(b); len += b.length; if (len >= CHUNK) flush(); },
+    close() {
+      if (closed) { if (err) throw err; return; }
+      closed = true;
+      try { flush(); fs.fsyncSync(fd); }
+      catch (e) { err = err || e; throw err; }
+      finally { fs.closeSync(fd); }
+    },
   };
 }
 
-/** 逐行改写 src → dst，换行结构原样保留（结尾有没有换行都照旧） */
-export function rewriteLines(src, dst, fn) {
-  const fd = fs.openSync(dst, "w");
+/** 逐行改写 src → dst，换行结构原样保留（结尾有没有换行都照旧）；写完 fsync 保持久 */
+export function rewriteLines(src, dst, fn, { mode = 0o600 } = {}) {
+  const fd = fs.openSync(dst, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0), mode);
   let parts = [], len = 0, prev = null;
-  const put = (s) => { const b = Buffer.from(s, "utf8"); parts.push(b); len += b.length; if (len >= CHUNK) { fs.writeSync(fd, Buffer.concat(parts, len)); parts = []; len = 0; } };
+  const put = (s) => { const b = Buffer.from(s, "utf8"); parts.push(b); len += b.length; if (len >= CHUNK) { writeAll(fd, Buffer.concat(parts, len)); parts = []; len = 0; } };
   try {
     forEachLine(src, (l) => { if (prev !== null) put(prev + "\n"); prev = fn(l); });
     if (prev) put(prev);
-    if (len) fs.writeSync(fd, Buffer.concat(parts, len));
+    if (len) writeAll(fd, Buffer.concat(parts, len));
+    fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
 }
 
@@ -81,10 +106,22 @@ const ZIP32 = 0xffffffff;
 const dosTime = (d) => ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff;
 const dosDate = (d) => (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff;
 
-export async function zipToFile(file, entries) {
-  const fd = fs.openSync(file, "w");
+/** fd0：调用方已经用 O_EXCL | O_NOFOLLOW 占好的文件，直接往里写，不关掉重开（11-03 审查 L-1） */
+export async function zipToFile(file, entries, fd0) {
+  const fd = fd0 ?? fs.openSync(file, "w");
   let off = 0;
-  const put = (b) => { fs.writeSync(fd, b); off += b.length; };
+  const writeChunkAsync = (b) => new Promise((resolve, reject) => {
+    const step = (pos) => {
+      if (pos >= b.length) return resolve();
+      fs.write(fd, b, pos, b.length - pos, null, (err, n) => {
+        if (err) return reject(err);
+        if (!n) return reject(new Error("short write"));
+        step(pos + n);
+      });
+    };
+    step(0);
+  });
+  const put = async (b) => { await writeChunkAsync(b); off += b.length; };
   const now = new Date(), central = [];
   try {
     for (const e of entries) {
@@ -92,17 +129,17 @@ export async function zipToFile(file, entries) {
       const h = Buffer.alloc(30);
       h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x0808, 6); h.writeUInt16LE(8, 8);
       h.writeUInt16LE(dosTime(now), 10); h.writeUInt16LE(dosDate(now), 12); h.writeUInt16LE(name.length, 26);
-      put(h); put(name);
+      await put(h); await put(name);
       let crc = 0, usize = 0, csize = 0;
       const src = e.file ? fs.createReadStream(e.file, { highWaterMark: CHUNK }) : [Buffer.from(e.data)];
       await pipeline(src,
         new Transform({ transform(c, _e, cb) { crc = zlib.crc32(c, crc); usize += c.length; cb(null, c); } }),
         zlib.createDeflateRaw({ level: 6 }),
-        new Writable({ write(c, _e, cb) { put(c); csize += c.length; cb(); } }));
+        new Writable({ write(c, _e, cb) { put(c).then(() => { csize += c.length; cb(); }, cb); } }));
       if (usize > ZIP32 || off > ZIP32) throw new Error(tz("会话包超过 4 GB，分几次导出"));
       const dd = Buffer.alloc(16);
       dd.writeUInt32LE(0x08074b50, 0); dd.writeUInt32LE(crc >>> 0, 4); dd.writeUInt32LE(csize, 8); dd.writeUInt32LE(usize, 12);
-      put(dd);
+      await put(dd);
       const c = Buffer.alloc(46);
       c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(0x0808, 8); c.writeUInt16LE(8, 10);
       c.writeUInt16LE(dosTime(now), 12); c.writeUInt16LE(dosDate(now), 14);
@@ -112,11 +149,11 @@ export async function zipToFile(file, entries) {
     }
     const cd = Buffer.concat(central), cdAt = off;
     if (cdAt + cd.length > ZIP32 || entries.length > 0xffff) throw new Error(tz("会话包超过 4 GB，分几次导出"));
-    put(cd);
+    await put(cd);
     const end = Buffer.alloc(22);
     end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
     end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(cdAt, 16);
-    put(end);
+    await put(end);
     return off;
   } catch (err) { try { fs.closeSync(fd); } catch {} fs.rmSync(file, { force: true }); throw err; }
   finally { try { fs.closeSync(fd); } catch {} }
@@ -134,6 +171,7 @@ export function zipEntries(file) {
     if (e < 0) throw new Error(tz("不是 zip 文件"));
     const n = tail.readUInt16LE(e + 10), cdLen = tail.readUInt32LE(e + 12), cdAt = tail.readUInt32LE(e + 16);
     if (cdAt + cdLen > size) throw new Error(tz("zip 目录损坏"));
+    if (cdLen > (256 << 20)) throw new Error(tz("zip 目录太大了"));   // 一次读进内存：别让一个包撑爆网关（11-03 审查 L-3）
     const cd = Buffer.alloc(cdLen);
     fs.readSync(fd, cd, 0, cdLen, cdAt);
     const out = [], lh = Buffer.alloc(30);
@@ -158,9 +196,12 @@ export function zipEntries(file) {
 /** 把一条解到 dst。budget = { left }：实际解出来的字节从里面扣（目录里写的大小可能是假的），扣光就停 */
 export async function zipExtract(file, ent, dst, budget, map) {
   const tooBig = () => new Error(tz("压缩包解开后太大，没有导入"));
+  const openDst = () => fs.openSync(dst, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0), 0o600);
   if (ent.csize === 0) {
     if (ent.usize || ent.crc) throw new Error(tz("压缩包里的 {name} 损坏了，没有导入", { name: ent.name }));
-    fs.writeFileSync(dst, ""); return;
+    const fd = openDst();
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    return;
   }
   const src = fs.createReadStream(file, { start: ent.data, end: ent.data + ent.csize - 1, highWaterMark: CHUNK });
   const steps = [src];
@@ -173,17 +214,33 @@ export async function zipExtract(file, ent, dst, budget, map) {
     flush(cb) { cb((crc >>> 0) !== ent.crc || (ent.usize !== ZIP32 && n !== ent.usize) ? new Error(tz("压缩包里的 {name} 损坏了，没有导入", { name: ent.name })) : null); },
   }));
   if (map) steps.push(lineMapper(map));
-  steps.push(fs.createWriteStream(dst));
-  try { await pipeline(...steps); } catch (e) { fs.rmSync(dst, { force: true }); throw e; }
+  const fd = openDst();
+  steps.push(fs.createWriteStream(dst, { fd, autoClose: false }));
+  try {
+    await pipeline(...steps);
+    fs.fsyncSync(fd);
+  } catch (e) {
+    try { fs.rmSync(dst, { force: true }); } catch {}
+    throw e;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
 }
 
 /** 请求体直接落盘（不进内存），返回字节数；超过 max 就停。App 按次签名的请求照 readBodyBuf 核体哈希 */
 export async function bodyToFile(req, file, max) {
   let n = 0;
   const h = crypto.createHash("sha256");
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0), 0o600);
   try {
-    await pipeline(req, new Transform({ transform(c, _e, cb) { if ((n += c.length) > max) return cb(new Error("body too large")); h.update(c); cb(null, c); } }), fs.createWriteStream(file));
+    await pipeline(req, new Transform({ transform(c, _e, cb) { if ((n += c.length) > max) return cb(new Error("body too large")); h.update(c); cb(null, c); } }), fs.createWriteStream(file, { fd, autoClose: false }));
     if (req.ccBodySha && h.digest("hex") !== req.ccBodySha) throw new Error("body does not match signature");
-  } catch (e) { fs.rmSync(file, { force: true }); throw e; }
+    fs.fsyncSync(fd);
+  } catch (e) {
+    try { fs.rmSync(file, { force: true }); } catch {}
+    throw e;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
   return n;
 }

@@ -7,7 +7,8 @@
 
 | 部分 | 来源 | 处理方式 |
 |---|---|---|
-| 256 个包：clang/lld/cmake/ninja/make、git/ssh、gdb/strace、python、node+npm、JDK 21、aapt2/d8/apksigner、bash/coreutils/grep/sed/awk、rg/fd/bat/delta/helix/yq/jq/sqlite… | [Termux 官方仓库](https://packages.termux.dev)，构建配方开源：[termux-packages](https://github.com/termux/termux-packages) | 构建时下载，校验哈希，**原样**打进 tar，只做前缀改写（见下） |
+| 其余 Termux 包：clang/lld/cmake/ninja/make、git/ssh、gdb/strace、python、node+npm、JDK 21、aapt2/d8/apksigner、bash/coreutils/grep/sed/awk、rg/fd/bat/delta/helix/yq/jq/sqlite… | [Termux 官方仓库](https://packages.termux.dev)，构建配方开源：[termux-packages](https://github.com/termux/termux-packages) | 构建时下载，校验哈希，**原样**打进 tar，只做前缀改写（见下） |
+| Go 语言模块 | 同一次 plan 冻结的 Termux `golang` 包（其中已含 Termux 的 Android 补丁） | 另应用 `go-android-loader.patch`，保留内部链接与 `CGO_ENABLED=0` 支持，修正 runtime 的用户参数并重建全部工具；替换项与原包逐项核哈希，见 `go-rebuild.mjs` / `go-overlay.mjs` |
 | `android.jar`（编译 APK 用的平台存根） | Google 官方 SDK 仓库 `platform-36_r02.zip` | **不入包**，许可协议不允许再分发。由用户在设备上自行下载并同意许可，与 Claude Code 本体同样处理 |
 
 **不再使用的：** C4droid 的 GCC 和原 `dshtc/prefix` 里的那批工具，全部被上表取代。
@@ -21,7 +22,7 @@ Termux 的程序在编译时把前缀 `/data/data/com.termux/` 写死了，ELF �
 /data/data/com.termux/  →  /data/data/li.dsh.dkt/
 ```
 
-RUNPATH、shebang、配置文件路径一次全部改对。**不需要 `LD_LIBRARY_PATH`、不需要包装脚本、不需要二进制补丁。**
+RUNPATH、shebang、配置文件路径一次全部改对。**不需要 `LD_LIBRARY_PATH`、不需要包装脚本。** Go 是唯一重建例外：显式经 `/system/bin/linker64` 启动时，内部链接入口会把 PROGRAM 留成普通参数，因此只在 `android/arm64` 的 `runtime.goargs()` 中对用户可见的 `os.Args` 隐藏 `linker64`，并给原始 `execve` 增加 EACCES loader 回退（Issue #272）。原始 `argc/argv` 仍用于环境变量定位，不改变平台链接策略，`CGO_ENABLED=0` 和内部链接照常可用。
 这一版改写了 1651 个文件里的 4977 处。
 
 > ⚠️ **所以发布版 App 的包名必须是 10 个字符。** 测试用的是 `li.dsh.dkt`。
@@ -36,16 +37,36 @@ node devkit.mjs build --target <10字符包名> [--groups ...]     # 产出 out/
 产物：
 
 - `out/devkit-<包名>.tar`：App 解到 `files/` 下即可。解完后跑一次 `usr/libexec/devkit/first-run.sh`
-- `devkit.lock.json`：每个包的版本、文件名、SHA256、配方链接，加上仓库快照时间
-- `SBOM.tsv`：同上，表格形式
+- `devkit.lock.json`：每个包的版本、许可证（`license`）、文件名、SHA256、配方链接，加上仓库快照时间
+- `SBOM.tsv`：同上（含 `license` 列），表格形式
+- `archive-sources.mjs`：按 `devkit.lock.json` 分类 GPL/LGPL 等著佐权包及 APK 内置 LGPL 库（`glibc`、`7-Zip`），拉取构建配方与上游源码包并核验 SHA-256 生成 `SOURCES.lock.json`，配合履行自二进制分发之日起至少三年的书面请求源码提供义务
 
-分组见 `devkit.json`：不加 `--groups` 时**全部分组都打进去**，即整包；按模块分块打见下面「模块」一节。包括 `graphics`（Mesa、Vulkan 加载器等 9 个公共图形包，2026-10-15 并入，GPU 与浏览器组件共用）和 `media`（ffmpeg，2026-10-15 夜并入：+30 包，下载 +21 MB，解开后 +87 MB；带 MediaCodec 硬件编码）。共 256 个包（devkit-2026.10.28；10.22.1 起基础模块补了 patch、ed、dos2unix、lsof、nano、inetutils、net-tools、tree，10.22.3 补上单独的 which 包），从 Termux 仓库下载约 447 MB，整包 gz 约 680 MB（10.22.2 修了 venv 用的 ensurepip pip wheel），解包后约 1.9 GB。
+分组见 `devkit.json`：不加 `--groups` 时**全部分组都打进去**，即整包；按模块分块打见下面「模块」一节。包括 `graphics`（Mesa、Vulkan 加载器等 9 个公共图形包，2026-10-15 并入，GPU 与浏览器组件共用）和 `media`（ffmpeg，2026-10-15 夜并入：+30 包，下载 +21 MB，解开后 +87 MB；带 MediaCodec 硬件编码）。共 273 个包（devkit-2026.11.21；10.22.1 起基础模块补了 patch、ed、dos2unix、lsof、nano、inetutils、net-tools、tree，10.22.3 补上单独的 which 包），从 Termux 仓库下载约 447 MB，整包 gz 约 680 MB（10.22.2 修了 venv 用的 ensurepip pip wheel），解包后约 1.9 GB。
 `extra` 组（typst、duckdb、imagemagick）依赖很重，作为选装。
 
 ## 发一版
 
 `node scripts/publish-devkit.mjs devkit-YYYY.MM.DD[.n] --why "这版改了什么"`：打 tag → 等 CI → 验签并核对 Release（每个 gz 都在、大小对；`devkit.json` 点名的包都进了清单；和上一版比少了包就停）→ 改钉 App（`devkit-sources.txt`、`devkit-pin.json`、本文的包数）→ 市场 `bases.json` 加一行并等组件重打 → 重打预置浏览器、签索引、上传 → 等镜像同步并逐字节核对 → 打预览包 → main 合到 test → 全链对账。
 中途失败再跑同一条命令，从没做完的那步接着来；`--check` 只对账不改东西。`devkit.json` 的分组里要写实际的包名，不写虚包（`man` 要写成提供它的 `mandoc`），否则对账认不出。
+
+## ABI 漂移检查与重打触发条件
+
+base 是冻结快照，Termux 仓库持续滚动。运行以下命令（或查看每周一自动运行的 `devkit-abi` 工作流）核对漂移：
+
+```sh
+node devkit/abi-check.mjs                                  # 自动读取 devkit-pin.json 对应的 devkit.lock.json 并与 Termux 仓库对比
+node devkit/abi-check.mjs --lock path/to/devkit.lock.json  # 指定任意底座锁文件
+node devkit/abi-check.mjs --fail-on-abi-major              # 发版前检查：出现 ABI-MAJOR 时退出码 1
+```
+
+分级规则定义在 `devkit/abi-policy.json`：
+
+| 级别 | 含义 | 是否需要重打 base |
+|---|---|---|
+| `ABI-MAJOR` | 共享库 SOVERSION / SONAME 变化（如 `libicu 78.3 → 79.1`、`openssl` / `libllvm` / `ffmpeg` 主版本、`glibc` 次版本）或语言运行时 ABI 变化（`python` 次版本、`nodejs` 主版本）。若 `devkit.lock.json` 含 `abi.sonames`，会下载漂移 `.deb` 实测 ELF `DT_SONAME` 消除误报 | **需要重打**（否则依赖这些库的新组件会链接失败；建议把积压的小修正合并进同一次重打） |
+| `REMOVED` | base 里的包在 Termux 仓库索引中已下线/改名 | **需人工确认**（检查是否被替代或影响组件依赖） |
+| `CLI-MAJOR` | 纯命令行工具主版本升级（如 `npm 11 → 12`、`gh`、`rg`） | **不必单独重打**（留待下次 `ABI-MAJOR` 时一并带入） |
+| `MINOR` / `PATCH` | 共享库或普通包的向后兼容更新 | **不必重打**（仅记录报告，不阻断普通 PR） |
 
 ## 模块（`modules`，cccodroid 0.3.9 起）
 
@@ -57,12 +78,24 @@ node devkit.mjs build --target <包名> --plan <plan>       # 按冻结记录打
 node devkit.mjs modules --plan <plan> --build --target <包名> --out DIR   # 逐块打包，合并出 modules.json
 ```
 
+Go 块要先从同一 plan 重建，再把 overlay 传给所有 `build` / `modules --build` 调用；含 `golang` 而未传 `--go-overlay` 会直接失败。重建沿用原包的内部链接策略，不需要 NDK：
+
+```sh
+node devkit/go-rebuild.mjs --plan out/modules.plan.json --cache cache --out out/go-overlay
+node devkit/devkit.mjs build --target cc.codroid --plan out/modules.plan.json \
+  --out out --cache cache --go-overlay out/go-overlay
+node devkit/devkit.mjs modules --plan out/modules.plan.json --build --target cc.codroid \
+  --out out/modules --cache cache --go-overlay out/go-overlay
+```
+
+format 4 的 `rebuild-info.json` 记录原 deb、补丁、内部链接与 runtime argv 修正标记及每个替换文件的 SHA-256；打包器还会核对目标平台、原文件哈希、工具覆盖完整性、过期补丁和路径越界。重建保持原包默认 `CGO_ENABLED=1`、LDSO 和跨目标编译器表；另用 `CGO_ENABLED=0` 构建真实程序，对照直接启动与显式 `linker64` 启动的参数和环境变量。公开 CI 用 `--compile-only` 交叉编译这些测试，不把无法执行的 Android 测试冒充运行通过。公开 CI 用同一脚本重建，不上传手工预编译的 Go 本体。
+
 - 基础模块（`required`）必装；其余模块只含超出基础的包。被两个以上模块用到、又不小于 `sharedMinMB` 的包自动提成**共享层**（目前是 libllvm），跟着用它的模块自动装卸。更小的共用包各模块各带一份（装到手机上是同一份文件）。
 - 每块一个 `devkit-<id>-<包名>.tar.gz`，带自己的 `MANIFEST`（逐文件 sha256）、`FILES`（全部路径含软链，卸载按它删）、`first-run.sh`；基础块在 `libexec/devkit/`，其余在 `libexec/devkit/modules/<id>/`。
 - 合并时检查：同一路径在两块里内容必须相同；alternatives 同组不能两块各给一个（依赖块已给、优先级不低的，打包时就跳过）。
 - CI 按「划分 → 整包 → 各块」走，同一个 Release 里整包（旧 App 用）和模块（新 App 用）出自同一份快照。
 - adb 单独成组并进基础模块：Shizuku 的无线调试自启动要用它。
-- 目前的可选模块：命令行增强（`cli`）、C/C++ 构建（`build`）、安卓打包（`android`）、GPU 图形（`graphics`）、音视频（`media`）、文档与数据（`extra`）、Go 语言（`go`，含 gopls / goimports / gofumpt / gotestsum / govulncheck / golangci-lint / dlv）、Node.js 生态（`node`，pnpm / yarn / bun / deno）。`clang` 与 `libllvm` 这类多块共用的大家伙由划分自动提成共享层（`lib-clang`、`lib-libllvm`）。
+- 目前的可选模块：命令行增强（`cli`，含 `tmux`/`git-lfs`/`fontconfig-utils`）、C/C++ 构建（`build`，含 `binutils`/`nasm`/`bison`/`flex`/`gperf`/`libtool`/`ccache`）、Autotools 与 Perl（`autotools`，`full: false`）、安卓打包（`android`）、GPU 图形（`graphics`）、音视频（`media`）、文档与数据（`extra`）、Go 语言（`go`，含 gopls / goimports / gofumpt / gotestsum / govulncheck / golangci-lint / dlv）、Node.js 生态（`node`，pnpm / yarn / bun / deno）、Rust 语言（`rust`，`full: false`，含 `rust-analyzer`，与 `build` 共享 `clang`/`libllvm` 层）、Python 现代工具（`python-tools`，`full: false`，`uv` / `ruff`）、JVM 语言（`jvm`，Kotlin / Scala / Groovy / Maven）、PHP（`php`，含 `composer`）、Erlang 与 Elixir（`beam`）、Lisp 与 Scheme（`lisp`，SBCL / ECL / Racket / Chicken / Guile / Janet / PicoLisp）、现代编译型语言（`native`，Nim / Crystal / D）、复古语言（`legacy`，Tcl / Gforth / GnuCOBOL / SWI-Prolog）、Haskell（`haskell`，`full: false`，GHC 9.12 + cabal，装后约 2.8 GB；devkit.mjs 流式打包后不再受内存上限限制）。`clang` 与 `libllvm` 这类多块共用的大家伙由划分自动提成共享层（`lib-clang`、`lib-libllvm`）。
 - 模块可以标 `"full": false`：整包里不放它，从整包升级上来的用户也不会自动装上（要用再到扩展页加）。后加的大模块（`go`、`node`）都这么标，免得只认整包的旧版 App 和整包用户升级时平白多下几百 MB。
 
 ## 组件（`component`）
@@ -99,7 +132,7 @@ node devkit.mjs component --recipe <配方目录> --target <10字符包名> --ba
 
 ## 构建时做的事（devkit.mjs）
 
-1. **校验索引**：取 `Release`，用它核对 `Packages.gz` 的 SHA256。InRelease 的 GPG 签名暂未验证，见 TODO。
+1. **校验索引与 PGP 签名**：成对拉取 `Release` 与 `Release.gpg`，用 `pgp.mjs` 钉死的 `TERMUX_KEYS` 验证 RSA 分离签名，再按 `Release` 核对 `Packages.gz` 的 SHA256 并提取包许可证。
 2. **求依赖闭包**：包括 Provides 虚包；`a | b` 取第一个能满足的。
 3. **下载**：用 curl，大包分 4 MB 块、8 路并行。整包哈希不对时，换镜像逐块复核，按两个来源一致选块。
 4. **解包**：先用 JS 解出 xz 这一个包来自举，之后全部用原生 xz 解压。全量构建约 1 分钟（有缓存时）。
@@ -124,8 +157,5 @@ node devkit.mjs component --recipe <配方目录> --target <10字符包名> --ba
 
 ## TODO
 
-- [ ] 验证 InRelease 的 GPG 签名（Termux 仓库公钥），而不只是走 HTTPS
-- [ ] SBOM 补许可证列：从配方的 `TERMUX_PKG_LICENSE` 抓取。另外有些包的配方在 `x11-packages/` 或 `root-packages/` 下，链接要修正
 - [ ] JDK 21 拖进了 x11/pulseaudio（它是完整 JDK）。看能否换 headless 方案减重
-- [ ] App 侧：解包 + first-run + 外部依赖（android.jar）的下载与许可确认界面
-- [ ] 换掉旧工具链之后，原来的 `cc4`/`cxx4`/`mk4`、glibc DNS 补丁、shell 槽位补丁就都不需要了
+- [ ] App 侧：外部依赖（android.jar）的下载与许可确认界面

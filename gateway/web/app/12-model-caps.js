@@ -67,15 +67,18 @@
     state.pendingModel = null;
   }
   // 只改这个会话；patch 为 null 表示回到跟随全局默认
-  let pickSeq = 0;
+  let pickSeq = 0, pickTail = Promise.resolve();
   async function pickSessModel(patch) {
     if (!view.sessionId) {
       state.pendingModel = patch ? { ...(state.pendingModel || {}), ...patch } : null;
       return refreshSessModel();
     }
     const sid = view.sessionId, gen = view.gen, seq = ++pickSeq;
-    const r = await api("/api/session-model", { method: "POST", headers: { "content-type": "application/json" },
+    const post = () => api("/api/session-model", { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(patch ? { id: sid, ...patch } : { id: sid, reset: true }) });
+    // 不只丢旧回执：请求本身也按点击顺序发，否则旧请求晚到服务端，仍会把最新选择盖回去。
+    // 前一次失败不阻断后一次；下面的 seq/view 校验仍负责不让旧回执画到别的会话。
+    const r = await (pickTail = pickTail.catch(() => {}).then(post));
     // 回执慢、人已经切到别的会话：A 的结果不许写进 B 的标签（审查 D-01）。抛出去让调用方别接着重画
     // 切走又切回来（A→B→A）、或者之后又选过一次：旧回执也不算（审查 #52 D-01）
     if (view.sessionId !== sid || view.gen !== gen || seq !== pickSeq) { const e = new Error(""); e.stale = true; throw e; }
@@ -87,11 +90,12 @@
   function paintModel(name) {
     state.chipModel = name;
     const eff = curEffort();
-    // 照设计稿拆成两片：型号（claude-opus-5-5 显示成 Opus 5.5）、思考强度；会话用的不是全局那家时前面再加一片接口名
-    const pretty = prettyModel(name), pv = curProv(), other = pv && globalProv() && pv !== globalProv();
-    modelEl.innerHTML = (other ? `<span class="chip chip-prov">${esc(provLabel(pv))}</span>` : "") +
-      `<span class="chip">${esc(pretty)}</span>${eff ? `<span class="chip">${esc(eff)}</span>` : ""}`;
-    modelEl.title = (other ? provLabel(pv) + " · " : "") + name;
+    // 照设计稿拆成两片：型号（claude-opus-5-5 显示成 Opus 5.5）、思考强度；接口名不占底栏（在选择器里看），免得长名字撑多行
+    const pretty = prettyModel(name);
+    modelEl.innerHTML = `<span class="chip">${esc(pretty)}</span>${eff ? `<span class="chip">${esc(eff)}</span>` : ""}`;
+    modelEl.title = name;
+    // #model-chip 是 display:contents，本身没有盒子，title 落不到实际上屏的 chip 上
+    modelEl.querySelectorAll(".chip").forEach((c) => { c.title = modelEl.title; });
   }
   modelEl.setAttribute("role", "button");
   modelEl.tabIndex = 0;
@@ -129,14 +133,18 @@
       p.style.maxHeight = Math.min(Math.round(w * 1.618), ar.top - 8 - 16) + "px";
     }
     // browse：模型清单正在看哪家（点上面的接口切换，只是看；点了模型才真换）
-    let info, browse = curProv(), ML = [];
+    let info, browse = curProv(), ML = [], loadSeq = 0;
     const list = m.querySelector(".mp-list"), q = m.querySelector(".mp-q");
     async function load() {
-      const want = browse;
+      const want = browse, my = ++loadSeq;
       let r;
       try { r = await api("/api/models" + sidQ(browse && browse !== curProv() ? "browse=" + encodeURIComponent(browse) : "")); }
-      catch (e) { list.textContent = t("拉取模型清单失败：{msg}", { msg: e.message }); return false; }
-      if (!m.isConnected || want !== browse) return false;
+      catch (e) {
+        if (!m.isConnected || my !== loadSeq || want !== browse) return false;
+        list.textContent = t("拉取模型清单失败：{msg}", { msg: e.message });
+        return false;
+      }
+      if (!m.isConnected || my !== loadSeq || want !== browse) return false;
       info = r; ML = r.models || [];
       if (r.providers) state.provList = r.providers;
       if (!browse) browse = r.provider;
@@ -149,17 +157,28 @@
     const paintEff = (levels, now) => {
       const opts = [["", t("默认")], ...levels.map((l) => [l, l])];
       effBox.innerHTML = levels.length
-        ? `<div class="seg mp-seg">${opts.map(([v, l]) => `<button type="button" class="${v === now ? "on" : ""}" data-eff="${esc(v)}">${esc(l)}</button>`).join("")}</div>`
+        ? `<div class="seg-scroll mp-scroll"><div class="seg mp-seg">${opts.map(([v, l]) => `<button type="button" class="${v === now ? "on" : ""}" data-eff="${esc(v)}">${esc(l)}</button>`).join("")}</div></div>`
         : `<span class="tiny">${t("这个模型没有可选的思考强度")}</span>`;
+      effBox.querySelector("button.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     };
     let effLevels = info.effortLevels || [];
     paintEff(effLevels, info.effort || "");
     // 跟随全局默认：没单独选过时只是说明一句；选过了给个按钮改回去
     const followBox = m.querySelector(".mp-follow");
-    const paintFollow = () => {
+    // 跟随的是「这个会话的默认」：项目可以有自己的默认接口 / 型号（#79），只看全局会把项目默认说错（195-E.5）
+    const followEff = () => {
       const d = state.settings || {};
+      const e = state.sessEff && (state.sessEff.inherited || (!state.sessEff.own && state.sessEff.provider ? state.sessEff : null));
+      return {
+        prov: e ? e.provider : globalProv(),
+        model: e ? (e.model || e.defaultModel || "") : (d.model || ""),
+        effort: e ? (e.effortRun ?? e.effort ?? "") : (d.effort || ""),
+      };
+    };
+    const paintFollow = () => {
       const usable = (state.provList || []).filter((p) => p.usable && !p.hidden).length;
-      const dm = (usable > 1 ? provLabel(globalProv()) + " · " : "") + (prettyModel(d.model) || t("默认")) + (d.effort ? " · " + d.effort : "");
+      const f = followEff();
+      const dm = (usable > 1 ? provLabel(f.prov) + " · " : "") + (prettyModel(f.model) || t("默认")) + (f.effort ? " · " + f.effort : "");
       followBox.innerHTML = own()
         ? `<button type="button" class="mp-item mp-reset"><span>${esc(t("改回跟随默认"))}</span><small>${esc(dm)}</small></button>`
         : `<div class="tiny">${esc(t("跟随默认：{model}", { model: dm }))}</div>`;
@@ -167,7 +186,8 @@
     paintFollow();
     followBox.addEventListener("click", async (e) => {
       if (!e.target.closest(".mp-reset")) return;
-      if (curProv() !== globalProv() && view.sessionId && !confirm(switchWarn(globalProv()))) return;
+      const to = followEff().prov;
+      if (curProv() !== to && view.sessionId && !confirm(switchWarn(to))) return;
       close();
       try { await pickSessModel(null); } catch (er) { return er.stale || toast(er.message, true); }
       paintModel(chipName());
@@ -189,8 +209,8 @@
       // 正在用的、全局默认的、正在看的那家总要列出来：不然藏了自己在用的那家，用户看不到现在是谁
       const ps = (state.provList || []).filter((p) => (p.usable && !p.hidden) || [curProv(), globalProv(), browse].includes(p.id));
       provWrap.classList.toggle("hidden", ps.length < 2);
-      provBox.innerHTML = `<div class="seg mp-seg mp-provseg">${ps.map((p) =>
-        `<button type="button" class="${p.id === browse ? "on" : ""}${p.id === curProv() ? " cur" : ""}${p.usable ? "" : " off"}" data-prov="${esc(p.id)}">${esc(provLabel(p.id))}</button>`).join("")}</div>` +
+      provBox.innerHTML = `<div class="seg-scroll mp-scroll"><div class="seg mp-seg mp-provseg">${ps.map((p) =>
+        `<button type="button" class="${p.id === browse ? "on" : ""}${p.id === curProv() ? " cur" : ""}${p.usable ? "" : " off"}" data-prov="${esc(p.id)}">${esc(provLabel(p.id))}</button>`).join("")}</div></div>` +
         // 总要列出的那几家可能用不了（没登录的官方账户、没下模型的端侧）：灰掉，看它时说一句
         (ps.some((p) => p.id === browse && !p.usable) ? `<div class="tiny mp-provhint">${esc(t("这一家还没就绪（没登录或没下模型），先到设置里配好"))}</div>` : "") +
         (browse !== curProv() ? `<div class="tiny mp-provhint">${esc(t("点一个模型，这个会话就换到「{name}」", { name: provLabel(browse) }))}</div>` : "");
@@ -270,6 +290,8 @@
       // 连着改型号时清单响应可能乱序回来：只认最后一次发出的，旧的别把下拉框和容量盖回去（#80）
       if (my !== modelsSeq) return null;          // null = 被后一次顶掉了（不是失败），调用方别拿原始设置去盖
       MODELS = r.models || [];
+      PJ.mLoaded = true;
+      dropProvModels();
       if (r.providers) state.provList = r.providers;
       const sel = $("set-model");
       // 原生厂商（官方账户）：不挑 = 用它自己的默认模型。
@@ -291,7 +313,8 @@
         : (dfltOpt ? "" : '<option value="">' + t("（该厂商不提供模型清单）") + '</option>')));
       // 没单独指定（current=null）的非原生厂商：实际跑的是它的默认型号，没有默认就是清单第一个（和网关同一套），
       // 下拉框和下面的说明都按它画，别停在随便哪一项上（审查 #52 D-03）
-      const curId = r.current || (!r.nativeModels && (MODELS.some((m) => m.id === r.defaultModel) ? r.defaultModel : MODELS[0]?.id)) || null;
+      // 默认型号不在清单里也照它画（网关照样用它跑），不能退到第一项、拿别的型号的窗口冒充（#102 04-003）
+      const curId = r.current || (!r.nativeModels && (r.defaultModel || MODELS[0]?.id)) || null;
       if (r.current) {
         sel.value = r.current;
         // 当前模型不在厂商 /models 的清单里（比如 DeepSeek 的 deepseek-flash 是兼容端点认的别名）：
@@ -301,7 +324,13 @@
           sel.value = r.current;
         }
       } else if (r.nativeModels) sel.value = "";
-      else if (curId) sel.value = curId;
+      else if (curId) {
+        sel.value = curId;
+        if (sel.value !== curId) {
+          sel.insertAdjacentHTML("afterbegin", `<option value="${esc(curId)}">${esc(curId)} · ${t("（当前，不在厂商清单里）")}</option>`);
+          sel.value = curId;
+        }
+      }
       $("model-count").textContent = t("{n} 个", { n: MODELS.length });
       // 自动起名的型号：跟对话 / 关 / 全局这家清单里的某个（存的不在清单里也补一项，别显示成空白）
       const tsel = $("set-titlemodel"), tv = state.settings.titleModel || "";
@@ -314,6 +343,11 @@
       // 用量条：总刻度用厂商给的真实窗口，但设了压缩窗口就改以它为满刻度。
       // 网关回 0 就是不知道：别拿下拉框落在的那一项兜底，那可能是别的型号（#82）
       loadCtxModel(r);
+      // 压缩线输入框是全局设置，和当前型号在不在清单里无关：型号清单为空、或当前型号是
+      // 别名不在清单里（第三方接口常见）时也要回填，否则「Claude 行为」页一直显示旧值，
+      // 用户再存一次旧值就把刚改的新值盖掉
+      const ac = $("set-autocompact");
+      if (ac && (acForce || document.activeElement !== ac)) ac.value = r.autoCompactWindow || "";
       const cur = MODELS.find((m) => m.id === curId);
       if (cur) {
         const k = (v) => (v ? Math.round(v / 1024) + "k" : "—");
@@ -321,8 +355,6 @@
         $("model-info").textContent =
                     t("上下文 {n} · 输出上限 {out} · 输入 {mods}", { n: k(cur.context_window), out: k(cur.max_output_tokens), mods: (cur.input_modalities || []).join(" / ") }) +
           t("｜这是默认值；单个会话在输入栏下面的模型标签里另选");
-        const ac = $("set-autocompact");
-        if (ac && document.activeElement !== ac) ac.value = r.autoCompactWindow || "";
       } else if (r.nativeModels) {
         $("model-info").innerHTML =
                     t("没指定模型 → <b>由 claude 自己决定</b>（官方账户当前默认 <code>{model}</code>）。", { model: esc(r.defaultModel || t("claude 内置默认")) }) +
@@ -332,11 +364,12 @@
                     t("该厂商由 claude 自己决定模型，没有可切换的清单。要指定就改 <code>ccapp-providers.json</code> 的 <code>defaultModel</code>。");
       } else $("model-info").textContent = "";    // 上一家的能力说明别留着（审查 #52 D-03）
       // 设置页是全局默认：只按全局型号的窗口画，不借顶栏当前会话的 state.ctxTotal（#76）
-      acPaint(Number(r.contextWindow) || 0, r.autoCompactWindow);
+      acPaint(Number(r.contextWindow) || 0, r.autoCompactWindow, r.compactDefault);
       return true;
     } catch (e) {
       if (my !== modelsSeq) return null;
       $("model-info").textContent = t("拉取模型清单失败：{msg}", { msg: e.message });
+      if (typeof provCatRetry === "function" && /HTTP 50[234]|Failed to fetch|NetworkError|Load failed/i.test((e && e.message) || "")) provCatRetry();
       return false;
     }
   }
@@ -365,7 +398,7 @@
     paint();
   }
   segMirror($("set-effort"), (o) => o.value || t("默认"));
-  const PERM_SHORT = { default: "问我", acceptEdits: "接受编辑", plan: "计划", auto: "自动", dontAsk: "不问就拒", bypassPermissions: "全部放行" };
+  const PERM_SHORT = { default: tk("问我"), acceptEdits: tk("接受编辑"), plan: tk("计划"), auto: tk("自动"), dontAsk: tk("不问就拒"), bypassPermissions: tk("全部放行") };
   // 权限模式用原生下拉：六项带说明，分段控件在手机上塞不下
   segMirror($("set-parallel"), (o) => o.value, ["1", "2", "3", "4"]);
   // 设置里的「打开用量页」
@@ -391,9 +424,15 @@
       t("档位越高思考越久。这是默认值；单个会话在输入栏下面另选");
   }
 
-  async function loadSettings() {
+  async function loadSettings() { return refreshSettings(true); }
+  async function refreshSettings(lists) {
     try {
-      state.settings = await api("/api/settings");
+      // 读的时候有保存在排队 / 在路上，或者读的途中又点了保存：这份快照可能早于那次保存，
+      // 拿它整份盖 state.settings 和控件，刚存上的值就在界面上退回去了。等保存排完再重读一次（UIFS-010 第二条）
+      const busy = savePending > 0, gen = saveGen;
+      const s = await api("/api/settings");
+      if (busy || gen !== saveGen) return saveQ.then(() => refreshSettings(lists));
+      state.settings = s;
       $("set-perm").value = state.settings.permissionMode || "default";
       // 输出风格清单由网关列（内置 + 自定义 .md），不再写死 —— 以前写死的 concise 根本不存在
       $("set-style").innerHTML = '<option value="">' + t("（默认）") + '</option>' +
@@ -406,10 +445,10 @@
       renderPermBar();
       renderDirs();
       fillMem();
-      await loadProviders();
+      if (lists) await loadProviders();
       // 清单拉成功时下拉框已经按网关算好的「实际生效」选上了；再拿原始设置盖一遍，
       // 存的值这家不支持（比如 high，这家只有 low/medium）就成了空白（审查 D-03）。拉失败才退回原始值
-      if ((await loadModels()) === false) {
+      if (lists && (await loadModels()) === false) {
         $("set-model").value = state.settings.model || "";
         $("set-effort").value = state.settings.effort || "";
       }
@@ -417,30 +456,51 @@
       if (pe && document.activeElement !== pe) { pe.max = state.settings.maxParallelCap || 16; pe.value = state.settings.maxParallel || 3; }
       $("set-static").checked = state.settings.staticCompat !== false;
       $("set-idlecompact").checked = state.settings.idleCompaction !== false;
-      $("set-guard").checked = state.settings.guard !== false;
       $("set-workisland").checked = state.settings.workIsland === true;
-      loadExecMode();
     } catch {}
   }
 
 
+  // 附加目录的增删串行化：连点两次时，第二次要基于第一次存完的结果算，不能各自拿着旧数组互相覆盖（195-E.12）
+  let dirQ = Promise.resolve();
+  function updateDirs(fn) {
+    dirQ = dirQ.then(async () => {
+      // 网关对 addDirs 是整组替换：先取它当前存的那组做底，别拿前端可能还没加载到的默认值把它清空（195-E.8）
+      let base = state.settings.addDirs || [];
+      try { const r = await api("/api/settings"); if (r && Array.isArray(r.addDirs)) base = r.addDirs; } catch {}
+      return saveSettings({ addDirs: fn(base) });
+    });
+    return dirQ;
+  }
   function renderDirs() {
     const dirs = state.settings.addDirs || [];
     $("dir-toggle").textContent = t("{n} 个", { n: dirs.length });
     $("dir-list").innerHTML = dirs.length
-      ? dirs.map((d, i) => `<div class="item"><div class="it-title">${esc(d)}</div>
+      ? dirs.map((d, i) => `<div class="item"><div class="it-title wrap" title="${esc(d)}">${esc(d)}</div>
           <div class="it-acts"><button data-i="${i}">${t("移除")}</button></div></div>`).join("")
       : '<div class="tiny">' + t("（没有附加目录）") + '</div>';
-    $("dir-list").querySelectorAll("button").forEach((b) => b.addEventListener("click", async () => {
-      const dirs2 = (state.settings.addDirs || []).filter((_, i) => i !== Number(b.dataset.i));
-      await saveSettings({ addDirs: dirs2 });
+    $("dir-list").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+      const gone = (state.settings.addDirs || [])[Number(b.dataset.i)];
+      if (gone == null) return;
+      updateDirs((ds) => ds.filter((d) => d !== gone));   // 按目录名删：连点时下标会变
     }));
   }
 
   // 附加目录照稿收成一个「N 个」按钮，点开才是清单和添加框
   $("dir-toggle").addEventListener("click", () => document.querySelectorAll("#dir-field .dir-more").forEach((x) => x.classList.toggle("hidden")));
 
-  async function saveSettings(patch) {
+  // 普通设置也串行保存（UIFS-010）：连点两次时两个请求并发，回执乱序的话，旧回执里那份整份
+  // settings 快照会把后一次保存的结果在 state.settings 和控件上盖回去。排队后按点击顺序发请求、
+  // 回执按序到达，合并整份快照就不会倒退。失败照旧只回滚自己这次的 patch（revertSet）。
+  let saveQ = Promise.resolve(), saveGen = 0, savePending = 0;   // 后两个给 loadSettings 判断快照是否过时
+  function saveSettings(patch) {
+    saveGen++; savePending++;
+    const run = () => saveSettingsNow(patch);
+    const p = saveQ.then(run, run);
+    saveQ = p.catch(() => {}).finally(() => { savePending--; });
+    return p;
+  }
+  async function saveSettingsNow(patch) {
     try {
       const r = await api("/api/settings", {
         method: "POST", headers: { "content-type": "application/json" },
@@ -460,11 +520,17 @@
     const S = state.settings || {};
     const v = { model: ["set-model", S.model || ""], titleModel: ["set-titlemodel", S.titleModel || ""], effort: ["set-effort", S.effort || ""], outputStyle: ["set-style", S.outputStyle || ""],
       maxParallel: ["set-parallel", S.maxParallel || 3] };
-    const c = { staticCompat: ["set-static", S.staticCompat !== false], idleCompaction: ["set-idlecompact", S.idleCompaction !== false], guard: ["set-guard", S.guard !== false],
+    const c = { staticCompat: ["set-static", S.staticCompat !== false], idleCompaction: ["set-idlecompact", S.idleCompaction !== false],
       workIsland: ["set-workisland", S.workIsland === true] };
     for (const k of Object.keys(patch || {})) {
       if (v[k] && $(v[k][0])) $(v[k][0]).value = v[k][1];
       if (c[k] && $(c[k][0])) $(c[k][0]).checked = c[k][1];
+    }
+    // 压缩线两个入口（设置页输入框 / 窗口未知时的数字框）都回到真正存着的值，滑块跟着重画
+    if (patch && "autoCompactWindow" in patch) {
+      const n = S.autoCompactWindow ? String(S.autoCompactWindow) : "";
+      for (const id of ["set-autocompact", "ac-num"]) { const el = $(id); if (el) el.value = n; }
+      acPaint(acWin, S.autoCompactWindow || 0, acDef);
     }
     if ("model" in patch || "effort" in patch) loadModels();
   }
@@ -488,17 +554,21 @@
   // 执行方式：存在 files/.exec-mode，重启网关生效（36 的包选「直接执行」网关会拒）
   let execPid = 0;
   async function loadExecMode() {
+    const visit = setVisit;
+    if (!setVisible("run", visit)) return;
     try {
       const r = await api("/api/exec-mode");
+      if (!setVisible("run", visit)) return;
       execPid = r.pid || 0;
       $("set-exec").value = r.pref;
       $("set-exec").querySelector('option[value="direct"]').disabled = !!r.must;
-      let now = t("现在是：{mode}", { mode: t(r.active === "loader" ? "经加载器" : "直接执行") });
+      let now = t("现在是：{mode}", { mode: r.active === "loader" ? t("经加载器") : t("直接执行") });
       if (r.ldso === "differ" || r.ldso === "missing") now += " · " + t("安装包里的 glibc 加载器和工具包里的不是同一版，经加载器暂时用不了：先更新工具包");
       $("exec-now").textContent = now;
     } catch {}
   }
   $("set-exec").addEventListener("change", async (e) => {
+    const visit = setVisit;
     try {
       await api("/api/exec-mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode: e.target.value }) });
       if (confirm(t("执行方式已保存。现在重启网关让它生效吗？打开的终端会断开。"))) {
@@ -508,6 +578,7 @@
         const old = execPid;
         for (let i = 0; i < 40; i++) {
           await new Promise((r) => setTimeout(r, 750));
+          if (!setVisible("run", visit)) break;
           try { const r = await api("/api/exec-mode"); if (r.pid && r.pid !== old) break; } catch {}
         }
       }
@@ -515,54 +586,174 @@
     loadExecMode();
   });
   $("set-idlecompact").addEventListener("change", (e) => saveSettings({ idleCompaction: e.target.checked }));
-  $("set-guard").addEventListener("change", (e) => saveSettings({ guard: e.target.checked }));
+  // 敏感操作再确认没有开关：一直开着，只在设置里说明它管什么（反破甲 11-03）
   const extSync = () => { $("set-extimg").checked = uiGet("extImg") !== "auto"; };
   extSync(); document.addEventListener("cc:ui", (e) => { if (e.detail.key === "extImg" || e.detail.key == null) extSync(); });
   $("set-extimg").addEventListener("change", (e) => uiSet("extImg", e.target.checked ? null : "auto"));
-  $("set-workisland").addEventListener("change", (e) => saveSettings({ workIsland: e.target.checked }));
+  // 工作岛：内置（cccodroid 本体实时通知 + 悬浮胶囊兜底）与旧伴侣应用兼容
+  let wiTimers = [];
+  function clearWiTimers() {
+    for (const id of wiTimers) clearTimeout(id);
+    wiTimers = [];
+  }
+  async function loadWorkIsland() {
+    const visit = setVisit, ok = latest("work-island");
+    if (!setVisible("claude", visit)) return;
+    const r = await api("/api/work-island").catch(() => null), box = $("wi-state"), built = $("wi-builtin");
+    if (!ok() || !setVisible("claude", visit)) return;
+    if (r && r.builtin && built) {
+      box.classList.add("hidden");
+      const showBuilt = !!r.wanted;
+      built.classList.toggle("hidden", !showBuilt);
+      if (!showBuilt) return;
+      const st = await api("/api/app/island_status").catch(() => null);
+      if (!ok() || !setVisible("claude", visit)) return;
+      if (!st || !st.ok) { built.classList.add("hidden"); return; }
+      $("wi-sys-row").classList.toggle("hidden", !st.systemSupported);
+      $("wi-sys").checked = !!st.systemIsland;
+      if ($("wi-icon-mode")) $("wi-icon-mode").value = st.iconMode || "action";
+      $("wi-ov").checked = !!st.overlay;
+      const hs = $("wi-host-st");
+      const needNtf = !st.notifEnabled || !st.chEnabled;
+      const needPromo = st.systemSupported && st.systemIsland && !needNtf && !st.canPostPromoted;
+      const needOv = st.overlay && !st.canDrawOverlays;
+      $("wi-ntf-btn").classList.toggle("hidden", !needNtf);
+      $("wi-promo-btn").classList.toggle("hidden", !needPromo);
+      $("wi-ov-btn").classList.toggle("hidden", !needOv);
+      let cls = "ok", txt = "";
+      if (needNtf) { cls = "warn"; txt = t("系统设置里关掉了本应用通知或工作岛渠道。"); }
+      else if (needPromo) { cls = "warn"; txt = t("系统尚未允许本应用显示实时通知，未开启前将以普通进度通知显示。"); }
+      else if (needOv) { cls = "warn"; txt = t("已开启悬浮胶囊兜底，但尚未授予悬浮窗权限。"); }
+      else if (st.systemSupported && st.systemIsland) { txt = t("✓ 系统实时通知已就绪"); }
+      else if (st.overlay) { txt = t("✓ 悬浮胶囊兜底已就绪"); }
+      else { cls = ""; txt = t("当前系统低于 Android 16，将以同卡进度通知显示，也可开启悬浮胶囊兜底。"); }
+      hs.className = "prov-state" + (cls ? " " + cls : "");
+      hs.textContent = txt;
+      hs.classList.toggle("hidden", !txt);
+      return;
+    }
+    if (built) built.classList.add("hidden");
+    const show = !!(r && r.supported && r.wanted && !r.started && !r.detecting && r.error);
+    box.classList.toggle("hidden", !show);
+    if (!show) return;
+    $("wi-state-txt").textContent = r.error.code === "blocked"
+      ? t("系统不允许本应用启动工作岛服务，所以没有显示。") + (r.error.detail ? "（" + r.error.detail + "）" : "")
+      : t("没检测到「工作岛」应用：装好后点重试。");
+  }
+  const wiLater = () => {
+    clearWiTimers();
+    const visit = setVisit;
+    if (setVisible("claude", visit)) for (const ms of [400, 2000, 6000]) wiTimers.push(setTimeout(() => { if (setVisible("claude", visit)) loadWorkIsland(); }, ms));
+  };
+  $("wi-retry").addEventListener("click", async () => {
+    await post("/api/work-island/retry").catch((e) => toast(e.message, true));
+    $("wi-state").classList.add("hidden");
+    wiLater();
+  });
+  $("wi-sys")?.addEventListener("change", (e) => post("/api/app/island_set", { systemIsland: e.target.checked })
+    .then(() => loadWorkIsland(), (err) => { toast(err.message, true); loadWorkIsland(); }));
+  $("wi-icon-mode")?.addEventListener("change", (e) => post("/api/app/island_set", { iconMode: e.target.value })
+    .then(() => loadWorkIsland(), (err) => { toast(err.message, true); loadWorkIsland(); }));
+  $("wi-ov")?.addEventListener("change", (e) => post("/api/app/island_set", { overlay: e.target.checked })
+    .then(() => loadWorkIsland(), (err) => { toast(err.message, true); loadWorkIsland(); }));
+  $("wi-preview")?.addEventListener("click", async (e) => {
+    const b = e.currentTarget;
+    if (b.disabled) return;
+    b.disabled = true;
+    try {
+      const r = await post("/api/app/island_preview", {});
+      toast(r && r.ok ? t("已开始试播 10 秒，切到桌面或看顶部状态栏") : t("试播失败"));
+      loadWorkIsland();
+    } catch (err) { toast(err.message, true); }
+    finally { setTimeout(() => { if (b.isConnected) b.disabled = false; }, 1200); }
+  });
+  $("wi-promo-btn")?.addEventListener("click", () => appPost("/api/app/island_promo_settings"));
+  $("wi-ov-btn")?.addEventListener("click", () => appPost("/api/app/island_overlay_settings"));
+  $("wi-ntf-btn")?.addEventListener("click", () => appPost("/api/app/notify_settings"));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && setVisible("claude")) loadWorkIsland(); });
+  $("set-workisland").addEventListener("change", (e) => saveSettings({ workIsland: e.target.checked }).then(wiLater));
   $("set-parallel").addEventListener("change", (e) => {
     const v = Math.round(Number(e.target.value));
     if (!(v >= 1)) { e.target.value = state.settings.maxParallel || 3; return; }
     saveSettings({ maxParallel: v }).then(() => { e.target.value = state.settings.maxParallel || v; });
   });
-  // ── 压缩线滑块（接口与型号页）：0–100 映射到 [20k, 模型窗口]；没设 = 交给 claude，滑块停在最右、虚线轨道 ──
-  const AC_MIN = 20000;
-  let acWin = 0, acSet = 0;
-  function acStep() { return Math.max(1000, Math.ceil((acWin - AC_MIN) / 100 / 1000) * 1000); }
-  function acTok(p) { return Math.min(acWin, Math.round((AC_MIN + (acWin - AC_MIN) * p / 100) / acStep()) * acStep()); }
-  function acPos(v) { return Math.max(0, Math.min(100, (v - AC_MIN) / (acWin - AC_MIN) * 100)); }
+  // ── 压缩线滑块（接口与型号页）：0–100 映射到 [100k, 模型窗口]；没设 = 交给 claude，滑块停在最右、虚线轨道 ──
+  // 100k 是 claude 认的下限（gw/models.mjs 的 defaultCompactLine 注释：只认 100k–1M），
+  // 以前允许 20k，上下文条按 20k 显示满格、claude 实际按 100k 压（0.6.10 审计 195-O.2）
+  const AC_MIN = 100000;
+  const AC_MAX = 1000000;
+  let acWin = 0, acSet = 0, acDef = 0, acForce = false;   // acDef：没设时网关给第三方型号的默认线（0 = 交给 claude）   // acForce：刚存过，焦点还在控件上也按存下的值回填（没存上就弹回去）
+  const acCap = () => Math.min(acWin, AC_MAX);
+  function acStep() { return Math.max(1000, Math.ceil((acCap() - AC_MIN) / 100 / 1000) * 1000); }
+  function acTok(p) { return Math.min(acCap(), Math.round((AC_MIN + (acCap() - AC_MIN) * p / 100) / acStep()) * acStep()); }
+  function acPos(v) { return Math.max(0, Math.min(100, (Math.min(v, acCap()) - AC_MIN) / (acCap() - AC_MIN) * 100)); }
   function acShow(v) {
-    const rg = $("ac-range"), pct = v ? acPos(v) : 100;
+    const rg = $("ac-range"), pct = v ? acPos(v) : acDef ? acPos(acDef) : 100;
     rg.style.setProperty("--p", pct + "%");
     $("ac-range").parentNode.classList.toggle("auto", !v);
-    $("ac-val").textContent = v ? t("{line} · 窗口的 {pct}%", { line: fmtTok(v), pct: Math.round(v / acWin * 100) }) : t("没设，交给 claude 按窗口决定");
+    $("ac-val").textContent = v ? t("{line} · 窗口的 {pct}%", { line: fmtTok(v), pct: Math.round(v / acWin * 100) })
+      : acDef ? t("没设：默认 {line} · 窗口的 {pct}%", { line: fmtTok(acDef), pct: Math.round(acDef / acWin * 100) })
+      : t("没设，交给 claude 按窗口决定");
     $("ac-auto").classList.toggle("hidden", !v);
   }
-  function acPaint(win, set) {
+  function acPaint(win, set, def) {
     const box = $("ac-slide");
-    acWin = Number(win) || 0; acSet = Number(set) || 0;
-    box.classList.toggle("hidden", acWin <= AC_MIN);
-    if (acWin <= AC_MIN) return;
+    acWin = Number(win) || 0; acSet = Number(set) || 0; acDef = Number(def) || 0;
+    const unknown = acWin <= AC_MIN;
+    // 窗口未知（厂商清单没报）：滑块没法按窗口换算，但用户仍得能改压缩线（195-E.10）。
+    // 换成数字框，设过的值照原样显示、可改；claude 对未知窗口按 200k 上限压（gw/models.mjs 的 compactLineOf）。
+    box.classList.remove("hidden");
+    if (unknown) {
+      $("ac-range").parentNode.classList.add("hidden");
+      box.querySelector(".ac-scale").classList.add("hidden");
+      $("ac-manual").classList.remove("hidden");
+      const num = $("ac-num");
+      if (acForce || document.activeElement !== num) num.value = acSet ? String(acSet) : "";
+      acForce = false;
+      $("ac-val").textContent = acSet
+        ? t("已设 {line}（模型窗口未知，按你设的生效）", { line: fmtTok(acSet) })
+        : t("未填（按 200k 算）");
+      $("ac-auto").classList.toggle("hidden", !acSet);
+      return;
+    }
+    $("ac-range").parentNode.classList.remove("hidden");
+    box.querySelector(".ac-scale").classList.remove("hidden");
+    $("ac-manual").classList.add("hidden");
     const rg = $("ac-range");
-    if (document.activeElement !== rg) rg.value = acSet ? acPos(acSet) : 100;
-    $("ac-min").textContent = fmtTok(AC_MIN); $("ac-max").textContent = fmtTok(acWin);
+    if (acForce || document.activeElement !== rg) rg.value = acSet ? acPos(acSet) : acDef ? acPos(acDef) : 100;
+    acForce = false;
+    $("ac-min").textContent = fmtTok(AC_MIN); $("ac-max").textContent = fmtTok(acCap());
     acShow(acSet);
+  }
+  /** 滑块和两个数字框共用同一套保存规则：空 / 0 / 乱填 = 交给 claude；claude 只认 100k–1M */
+  function acSaveFrom(el) {
+    const raw = el.value.trim();
+    let n = raw ? Math.round(Number(raw)) : null;
+    if (n == null || !Number.isFinite(n) || n <= 0) n = null;   // 空 / 0 / 乱填 = 交给 claude
+    else if (n < AC_MIN) {
+      // 更小的它按 100k 处理：界面别让人设成 20k，免得上下文条按 20k 显示满格（195-O.2）
+      n = AC_MIN;
+      toast(t("压缩线最小 100k，已按 100k 存"));
+    } else if (n > AC_MAX) {
+      n = AC_MAX;
+      toast(t("压缩线最大 1M，已按 1M 存"));
+    }
+    el.value = n == null ? "" : String(n);
+    saveSettings({ autoCompactWindow: n }).then(() => { acForce = true; return loadModels(); });
   }
   $("ac-range").addEventListener("input", (e) => acShow(acTok(+e.target.value)));
   $("ac-range").addEventListener("change", (e) => {
     const v = acTok(+e.target.value);
-    saveSettings({ autoCompactWindow: v }).then(() => loadModels());
+    saveSettings({ autoCompactWindow: v }).then(() => { acForce = true; return loadModels(); });
   });
-  $("ac-auto").addEventListener("click", () => saveSettings({ autoCompactWindow: null }).then(() => loadModels()));
-  $("set-autocompact").addEventListener("change", (e) => {
-    const v = e.target.value.trim();
-    saveSettings({ autoCompactWindow: v ? Number(v) : null }).then(() => loadModels());
-  });
-  $("btn-add-dir").addEventListener("click", () => {
+  $("ac-auto").addEventListener("click", () => saveSettings({ autoCompactWindow: null }).then(() => { acForce = true; return loadModels(); }));
+  $("set-autocompact").addEventListener("change", (e) => acSaveFrom(e.target));
+  $("ac-num").addEventListener("change", (e) => acSaveFrom(e.target));
+  $("btn-add-dir").addEventListener("click", async () => {
     const v = $("inp-dir").value.trim();
     if (!v) return;
-    saveSettings({ addDirs: [...(state.settings.addDirs || []), v] });
-    $("inp-dir").value = "";
+    const r = await updateDirs((ds) => (ds.includes(v) ? ds : [...ds, v]));
+    if (r) $("inp-dir").value = "";   // 没存上时留着输入，改一下还能重试
   });
   $("btn-cli-doctor").addEventListener("click", async () => {
     const box = $("cli-out");
@@ -587,15 +778,17 @@
   }
 
   async function loadCaps() {
+    const ok = latest("caps");
     try {
-      state.caps = await api("/api/capabilities"); state.capsErr = "";
+      const r = await api("/api/capabilities");
+      if (!ok()) return;
+      state.caps = r; state.capsErr = "";
       renderCaps();
     } catch (e) {
+      if (!ok()) return;
       // 一次都没拿到过：说清楚读取失败、给重试，别只剩空标题（审查 F-008）
       state.capsErr = e.message || "?";
-      if (!state.caps) { renderCaps(); $("cap-tiles").innerHTML = `<div class="tile big"><span class="k">${esc(t("能力清单读取失败：{msg}", { msg: state.capsErr }))}</span><button class="btn sm ghost" id="caps-retry">${esc(t("重试"))}</button></div>`; }
-      // 读成过、这次刷新失败：旧清单照摆，顶上标明是上次的并给重试（审查 F-008 复测）
-      else renderCaps();
+      renderCaps();
     }
   }
 
@@ -609,16 +802,21 @@
   const READ_TOOLS = new Set(["Read", "Grep", "Glob", "LS", "TodoWrite", "TodoRead", "Task", "Agent", "NotebookRead", "ExitPlanMode", "BashOutput", "KillShell", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet"]);
   const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
   function toolPerm(name, mode, rules) {
-    const hit = (list) => (list || []).some((r) => r === name || (r.endsWith("*") && name.startsWith(r.slice(0, -1))));
+    // mcp__服务名 这样的规则管这个服务下的全部工具
+    const hit = (list) => (list || []).some((r) => r === name || (r.endsWith("*") && name.startsWith(r.slice(0, -1))) || (r.startsWith("mcp__") && !r.slice(5).includes("__") && name.startsWith(r + "__")));
     const part = (list) => (list || []).some((r) => r.startsWith(name + "("));
     if (hit(rules.deny)) return "deny";
     if (hit(rules.ask)) return "ask";
     if (hit(rules.allow)) return "allow";
+    // 带括号的拒绝 / 询问规则在任何模式下都照样生效：不能因为是免确认模式或只读工具就标「允许」
+    if (part(rules.deny) || part(rules.ask)) return "rule";
     if (mode === "bypassPermissions") return "allow";
     if (mode === "plan" && (EDIT_TOOLS.has(name) || name === "Bash")) return "deny";
     if (mode === "acceptEdits" && EDIT_TOOLS.has(name)) return "allow";
     if (READ_TOOLS.has(name)) return "allow";
     if (part(rules.allow) || part(rules.deny)) return "rule";
+    if (mode === "dontAsk") return "deny";
+    if (mode === "auto") return "rule";
     return "ask";
   }
   const permPill = (p) => ({ allow: `<span class="pill ok"><svg class="ei" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg> ${t("允许")}</span>`, ask: `<span class="pill">${t("询问")}</span>`,
@@ -626,6 +824,11 @@
   const capRows = (arr, fn) => arr?.length ? arr.map(fn).join("") : '<div class="row"><span class="tiny">' + t("（暂无数据，先发一条消息即可从 CLI 获取）") + "</span></div>";
 
   function renderCaps() {
+    if (!pageVisible("caps")) return;   // 聊天补全仍在启动时取得清单，只推迟整页 DOM。
+    if (!state.caps && state.capsErr) {
+      $("cap-tiles").innerHTML = `<div class="tile big"><span class="k">${esc(t("能力清单读取失败：{msg}", { msg: state.capsErr }))}</span><button class="btn sm ghost" id="caps-retry">${esc(t("重试"))}</button></div>`;
+      return;
+    }
     const c = state.caps || {};
     setPageSub("caps", c.version ? t("Claude Code {ver} · 这一轮能用的", { ver: c.version }) : t("这一轮 Claude 能用的"));
     const cmds = c.slashCommands || [];
@@ -675,7 +878,7 @@
   $("caps-cmds").addEventListener("click", (e) => {
     const b = e.target.closest("[data-cmd]"); if (!b) return;
     closePage();
-    inputEl.value = b.dataset.cmd + " "; autoGrow(); inputEl.focus();
+    insertAtCursor(b.dataset.cmd); inputEl.focus();   // 不覆盖未发送草稿（196 输入框域）
   });
 
   $("btn-refresh-mcp").addEventListener("click", async () => {

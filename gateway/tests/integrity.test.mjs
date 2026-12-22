@@ -56,6 +56,22 @@ test("封签：没记录的旧会话不打扰；两轮之间被追加、被改�
   assert.equal(checkSession(c.sid, c.file), "edited", "截短");
 });
 
+test("封签大文件：中间等长改动也认得出（红队 11-07：旧版 128 MB 只哈希头尾，改中间 48 字节哈希不变）", async () => {
+  const { sealSession, checkSession } = await import("../gw/integrity.mjs");
+  const { CFG } = await import("../gw/config.mjs");
+  const f = fs.mkdtempSync(path.join(CFG.home, "seal-big-")) + "/s.jsonl";
+  fs.writeFileSync(f, "{\"a\":1}\n");
+  fs.truncateSync(f, 128 << 20);   // 128 MB（稀疏），旧版头尾各 32 MB 之外的改动看不见
+  const sid = "big-seal-test";
+  sealSession(sid, f);
+  assert.equal(checkSession(sid, f), null, "封完没动过");
+  const fd = fs.openSync(f, "r+");
+  fs.writeSync(fd, Buffer.from("x".repeat(48)), 0, 48, (64 << 20) + 100);   // 正中间 48 字节，等长
+  fs.closeSync(fd);
+  assert.equal(checkSession(sid, f), "edited", "中间被改必须认得出");
+  fs.unlinkSync(f);
+});
+
 test("网关自己删消息、撤销、分叉：干净的不报；原本被外部改过的，分叉和删完都还带着标记", async () => {
   const { sealSession, checkSession } = await import("../gw/integrity.mjs");
   const { deleteMessage, undoDelete, forkSession } = await import("../gw/sessionops.mjs");
@@ -102,4 +118,27 @@ test("导入的会话带 imported 标记，第一次接着聊会提醒", async (
   const { findSessionFile } = await import("../gw/sessions.mjs");
   assert.equal(checkSession(sid, findSessionFile(sid).file), "imported");
   assert.match(integrityNote("imported"), /imported from a file/);
+});
+
+test("收尾按起进程前拍的底核：这一轮只往后追加照常封干净；运行期间前面被改、被截短，标 edited 且提醒交出去也不清（199-S-04）", async () => {
+  const { sealSession, checkSession, sessionAnchor } = await import("../gw/integrity.mjs");
+  const add = (f, t) => fs.appendFileSync(f, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: t }] } }) + "\n");
+  const a = session(["一"]); sealSession(a.sid, a.file);
+  let base = sessionAnchor(a.file);
+  add(a.file, "这一轮的回答");
+  sealSession(a.sid, a.file, { clear: true, base });
+  assert.equal(checkSession(a.sid, a.file), null, "只追加：干净");
+
+  base = sessionAnchor(a.file);
+  const t = fs.readFileSync(a.file, "utf8"); fs.writeFileSync(a.file, t.replace('"一"', '"壹"'));
+  add(a.file, "这一轮的回答");
+  sealSession(a.sid, a.file, { clear: true, base });
+  assert.equal(checkSession(a.sid, a.file), "edited", "运行期间改了前面：不能被收尾洗白");
+
+  const b = session(["二", "三"]); sealSession(b.sid, b.file);
+  base = sessionAnchor(b.file);
+  fs.truncateSync(b.file, 10); add(b.file, "x");
+  sealSession(b.sid, b.file, { base });
+  assert.equal(checkSession(b.sid, b.file), "edited", "截短后再追加");
+  assert.equal(sessionAnchor(null), null);
 });

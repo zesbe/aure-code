@@ -1,24 +1,38 @@
 {
  "v": 1,
- "updated": "2026-10-25T02:14:07.308Z",
+ "updated": "2026-12-11T11:26:13.155Z",
  "notices": [
   {
-   "id": "20261025-stance",
-   "level": "info",
-   "from": "2026-10-25",
+   "id": "20261211-v085-reinstall",
+   "level": "warn",
+   "from": "2026-12-11",
    "title": {
-    "zh": "严正声明",
-    "en": "Our position"
+    "zh": "v0.8.5 旧包覆盖安装说明",
+    "en": "Reinstalling the updated v0.8.5 package"
    },
    "body": {
-    "zh": "cccodroid 坚决反对以下做法：反代、共享或转售账户；破甲，即绕过模型的安全限制；用 agent 批量注册、养号、刷屏，冒充真人发言。项目不提供相关功能，不接受这类 PR 和组件，也不帮忙排查这类用法出的问题。",
-    "en": "cccodroid firmly opposes reverse proxies and shared or resold accounts, jailbreaking a model's safety limits, and using agents to register, farm or run accounts in bulk while posing as real people. The project offers no such features, accepts no PRs or components for them, and won't help troubleshoot problems that come from them."
+    "zh": "很抱歉还得发个通知打扰，多有冒犯，还请见谅。\n早先发布的v0.8.5旧包有一处小问题，ai发版发现之后直接越权发v0.8.6被我紧急叫停然后撤回了两版旧包，这一系列乌龙带来的使用上的问题希望各位谅解。\n第一次下载的用户不受影响，但已经下载了旧包的，建议前往官网cccodroid.net和github仓库下载页下载v0.8.5新包覆盖安装。\n感谢各位的理解与支持！",
+    "en": "Sorry to send another notice and disturb you; I hope you’ll excuse the interruption.\nA minor issue was found in the earlier v0.8.5 package. After discovering it during the release process, the AI overstepped its authority and published v0.8.6 directly. I stopped it immediately and withdrew both old packages. Please accept my apologies for the inconvenience caused by this series of mishaps.\nUsers downloading for the first time are unaffected. If you already downloaded an old package, please go to the official website, cccodroid.net, or the GitHub repository’s Releases page and download the new v0.8.5 package to install over it.\nThank you for your understanding and support!"
+   }
+  },
+  {
+   "id": "20261123-v0720-manual",
+   "level": "warn",
+   "from": "2026-11-23",
+   "until": "2026-12-23",
+   "maxVer": "0.7.19",
+   "title": {
+    "zh": "请升级至 v0.7.20（静默安装受阻时请手动覆盖）",
+    "en": "Please update to v0.7.20 (install manually if silent update stalls)"
    },
-   "until": "2026-11-08",
-   "link": "https://github.com/greyoak111/cccodroid/blob/main/README.zh-CN.md#本项目反对的做法",
+   "body": {
+    "zh": "v0.7.19（含开发版 v0.7.19-dev.1）存在静默自更新超时失败、Shizuku 误报未授权及设置页偶发 502 等问题，已在 v0.7.20 / v0.7.20-dev.1 修复。从旧版更新时建议直接下载新版 APK 手动覆盖安装，或硬等静默安装超时后在自动弹出的系统安装器中手动点击安装（数据与会话完整保留）。",
+    "en": "v0.7.19 (including v0.7.19-dev.1) has regressions causing silent self-update timeouts, false Shizuku unauthorized status, and occasional HTTP 502 errors in Settings, fixed in v0.7.20 / v0.7.20-dev.1. To update from an affected build, please download the new APK and overwrite-install manually, or wait out the silent-install timeout and tap Install in the system prompt (all data and sessions are preserved)."
+   },
+   "link": "https://github.com/greyoak111/cccodroid/releases",
    "linkText": {
-    "zh": "完整说明",
-    "en": "Details"
+    "zh": "前往下载",
+    "en": "Releases"
    }
   }
  ]

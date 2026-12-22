@@ -1,5 +1,6 @@
   // ── 扩展：插件 / 技能 / MCP ──────────────────────────────────────────
   const ext = { q: "", offset: 0, busy: false };
+  const extLatest = (k) => (typeof latest === "function" ? latest(k) : () => true);
   // 设计稿的行：左名称 + 一行等宽小字，右边大小 / 状态 / 按钮；说明、依赖这些点一下行才展开（.it-more），进度条一直在
   const EI = {
     lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
@@ -14,6 +15,7 @@
     tool: '<path d="M4 20l7-7M14 4l6 6-3 3-6-6zM10 8l6 6"/>',
     play: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+    plug: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
     puzzle: '<path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3z"/>',
   };
   const ei = (n) => `<svg class="ei" viewBox="0 0 24 24">${EI[n]}</svg>`;
@@ -36,20 +38,46 @@
       ${acts ? `<div class="it-acts">${acts}</div>` : ""}</div>`;
 
   // ── 工具包模块（0.3.9 起）：基础 + 随装随卸的模块；用途、命令、包、大小、依赖、谁在用都摆出来 ──
-  let modTimer = 0;
+  let modTimer = 0, modLoad = 0, modHasItems = false, modMoving = false, compMoving = false;
+  // 模块装完 / 卸完后组件卡要跟着刷新：组件装的正是刚补上的模块，不刷新的话安装按钮一直是灰的（0.6.10 审计 195-I.4）
+  let modTouched = false;
   const MOD_USES = () => ({
     claude: t("Claude Code 本身"), git: t("git 面板"), terminal: t("终端"), shizuku: t("Shizuku 一键启动（无线调试）"), search: t("Claude 搜代码、看差异"),
     "native-build": t("编译原生程序"), apk: t("打 APK"), "usb-adb": t("USB 调试"), "gpu-components": t("GPU 组件（Blender、浏览器等）"),
     media: t("音视频处理"), docs: t("排版、表格分析、图片处理"),
   });
+  // 停用名单（F5）：组件、模块停用 = 不再告诉 Claude，命令文件还在
+  const extOffNow = () => api("/api/ext/off").catch(() => ({ comp: [], mod: [] }));
+  const OFF_TIP = () => t("停用后 Claude 看不到它，命令文件还在，随时可以启用。");
   async function loadModules() {
     clearTimeout(modTimer);
-    const r = await api("/api/devkit/modules").catch(() => null);
+    const visit = pageVisit, req = ++modLoad, live = () => pageVisible("ext", visit) && req === modLoad;
+    if (!live()) return;
+    let netErr = null;
+    const [r, xoff] = await Promise.all([sameGet("/api/devkit/modules").catch((e) => { netErr = e; return null; }), extOffNow()]);
+    if (!live()) return;
+    if (netErr && modHasItems) {
+      if (modMoving && pageOn("ext")) modTimer = setTimeout(() => { if (live()) loadModules(); }, 1500);
+      return;
+    }
+    const modOff = new Set(xoff.mod || []);
     const on = !!(r && r.supported && r.modular);
     $("mod-field").classList.toggle("hidden", !on);
-    if (!on) return;
+    if (!on) { if (!netErr) { modHasItems = false; modMoving = false; } return; }
+    modHasItems = true;
     const items = r.items || [], byId = Object.fromEntries(items.map((m) => [m.id, m]));
-    const nameOf = (id) => esc(pickLang((byId[id] || {}).name) || id);
+    // 多个共享运行库（lib-clang / lib-guile / lib-libllvm / lib-openjdk-21）在 modules.json 里默认同名，按 id 后缀区分
+    const modLabel = (m) => {
+      if (!m) return "";
+      const base = pickLang(m.name) || m.id;
+      if (m.kind === "shared" && /^lib-/.test(m.id) && m.id.length > 4) {
+        const tag = m.id.slice(4);
+        if (!base.includes(tag)) return isZh() ? `${base}（${tag}）` : `${base} (${tag})`;
+      }
+      return base;
+    };
+    const rawNameOf = (id) => modLabel(byId[id]) || id;
+    const nameOf = (id) => esc(rawNameOf(id));
     const inst = items.filter((m) => m.state === "ok");
     $("mod-count").textContent = inst.length + "/" + items.length;
     ext.nMod = items.length; extSub();
@@ -69,7 +97,9 @@
       const deps = (m.deps || []).filter((d) => byId[d] && !byId[d].required);
       if (deps.length) desc += '<div class="tiny">' + t("依赖：{list}", { list: listOf(deps.map(nameOf)) }) + "</div>";
       if (m.kind === "shared" && (m.users || []).length) desc += '<div class="tiny">' + t("给这些模块用：{list}", { list: listOf(m.users.map(nameOf)) }) + "</div>";
-      const used = [...(m.usedBy.modules || []).map(nameOf), ...(m.usedBy.components || []).map((c) => esc(c))];
+      const ub = m.usedBy || {};   // 缺 usedBy 时不能让整个模块列表渲染失败、轮询也停（196 前端注入域）
+      const usedRaw = [...(ub.modules || []).map(rawNameOf), ...(ub.components || []), ...(ub.pkgs || []).map((n) => "pkg " + n)];
+      const used = usedRaw.map(esc);
       if (used.length) desc += '<div class="tiny">' + t("正在用它的：{list}", { list: listOf(used) }) + "</div>";
       if (m.error) desc += '<div class="tiny err">' + esc(m.error) + "</div>";
       // 命令与包：点开看全部
@@ -90,19 +120,35 @@
         // 连同还没装的依赖一起算下载量
         const chain = [...deps.filter((d) => byId[d].state !== "ok"), m.id];
         size = MB(chain.reduce((s, id) => s + byId[id].download, 0));
-        acts = (m.state === "error" ? sdot("err", st) : "") + btn("install", m.id, ei("download") + (m.state === "error" ? t("重试") : t("安装")), ' class="btn sm"' + (chain.length > 1 ? ` data-chain="${esc(listOf(chain.map(nameOf)))}"` : ""));
+        acts = (m.state === "error" ? sdot("err", st) : "") + btn("install", m.id, ei("download") + (m.state === "error" ? t("重试") : t("安装")), ' class="btn sm"' + (chain.length > 1 ? ` data-chain="${esc(listOf(chain.map(rawNameOf)))}"` : ""));
       } else if (m.state === "downloading" || m.state === "verifying" || m.state === "installing") acts = sdot("warn", st) + (m.state === "installing" ? "" : btn("cancel", m.id, t("取消"), ' class="btn sm ghost"'));
-      else if (m.state === "ok") acts = btn("remove", m.id, t("卸载"), ' class="btn sm ghost"' + (used.length ? ' data-usedby="' + listOf(used) + '"' : ""));
-      const tag = m.required ? `<span class="tag">${ei("lock")}${t("必装")}</span>` : m.kind === "shared" ? `<span class="tag">${t("共享运行库")}</span>` : "";
-      return rowItem(esc(pickLang(m.name) || m.id) + tag, '<span class="mono">' + (m.key || []).map(esc).join(" ") + "</span>",
+      else if (m.state === "ok") acts = btn("toggle", m.id, modOff.has(m.id) ? t("启用") : t("停用"), ` class="btn sm ghost" data-on="${modOff.has(m.id) ? 1 : 0}" title="${esc(OFF_TIP())}"`)
+        + btn("remove", m.id, t("卸载"), ' class="btn sm ghost"' + (usedRaw.length ? ` data-usedby="${esc(listOf(usedRaw))}"` : ""));
+      const tag = m.required ? `<span class="tag">${ei("lock")}${t("必装")}</span>` : m.kind === "shared" ? `<span class="tag">${t("共享运行库")}</span>`
+        : m.state === "ok" && modOff.has(m.id) ? `<span class="tag">${t("已停用")}</span>` : "";
+      return rowItem(esc(modLabel(m) || m.id) + tag, '<span class="mono">' + (m.key || []).map(esc).join(" ") + "</span>",
         '<span class="num">' + size + "</span>" + acts, { more: desc, extra: bar });
     }).join("");
-    if (moving && pageOn("ext")) modTimer = setTimeout(loadModules, 1500);
+    modMoving = moving;
+    if (moving && pageOn("ext")) modTimer = setTimeout(() => { if (live()) loadModules(); }, 1500);
+    // 装 / 卸完成后（列表里不再有进行中的那块）再刷组件卡；模块 POST 一返回任务才刚起，不能当场刷
+    if (!moving && modTouched && pageOn("ext")) { modTouched = false; loadComponents(); }
   }
   $("mod-list").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-c]");
     if (!b) return;
+    // 模块列表在扩展页里：同样是 data-c 按钮，冒泡上去会被组件的处理器当成组件再装/卸一遍（取消确认框之后也会）
+    e.stopPropagation();
     const c = b.dataset.c, id = b.dataset.id;
+    if (c === "toggle") {
+      b.disabled = true;
+      try {
+        const r = await post("/api/ext/off", { kind: "mod", id, on: b.dataset.on === "1" }).catch((e2) => ({ ok: false, message: e2.message }));
+        toast(r.ok ? (b.dataset.on === "1" ? t("已启用") : t("已停用") + " · " + OFF_TIP()) : t("失败：{msg}", { msg: r.message || "" }), !r.ok);
+        await loadModules();
+      } finally { if (b.isConnected) b.disabled = false; }
+      return;
+    }
     if (c === "remove") {
       if (b.dataset.usedby) return toast(t("{names} 要用它，先卸载那些", { names: b.dataset.usedby }), true);
       if (!confirm(t("卸载这个模块？它的命令会从工具包里删掉，别的模块和组件还在用的文件会留下。以后可以随时再装。"))) return;
@@ -110,8 +156,12 @@
     if (c === "install" && b.dataset.chain && !confirm(t("会一起装上：{list}。继续？", { list: b.dataset.chain }))) return;
     b.disabled = true;
     const r = await post("/api/devkit/modules/" + c, { id }).catch((e2) => ({ ok: false, message: e2.message }));
-    if (!r.ok) toast(r.message || t("失败"), true);
-    setTimeout(loadModules, 300);
+    if (!r.ok) {
+      toast(r.message || t("失败"), true);
+      if (b.isConnected) b.disabled = false;
+    } else modTouched = true;   // 任务结束后刷组件卡（见 loadModules 末尾）
+    clearTimeout(modTimer);
+    modTimer = setTimeout(() => loadModules().finally(() => { if (b.isConnected) b.disabled = false; }), 300);
   });
 
   function loadExt() { loadModules(); loadComponents(60); loadCustom(); loadExtPlugins(); loadExtCmds(); loadExtSkills(); loadExtMcp(); loadExtMarkets(); loadExtHooks(); }
@@ -121,7 +171,7 @@
   const tg = (s) => encodeURIComponent(String(s));
   const extPick = {}, extLabels = {};
   const CAT = () => ({ dev: t("开发工具"), office: t("文档办公"), media: t("图像影音"), science: t("科学计算"), eda: t("电子设计"),
-    cad: t("3D 与建模"), ai: t("AI 推理"), gpu: t("GPU 与驱动"), net: t("网络"), other: t("其他") });
+    cad: t("3D 与建模"), ai: t("AI 推理"), gpu: t("GPU 与驱动"), net: t("网络"), mcp: "MCP", other: t("其他") });   // MCP：各语言都叫这个名，不进词典
   function renderIdx(sec, labels) {
     if (labels) extLabels[sec] = labels; else labels = extLabels[sec] || [];
     const bar = $(sec + "-idx"); if (!bar) return;
@@ -134,14 +184,19 @@
       ...[...count.keys()].filter((g) => !known.has(g)).sort().map((g) => [g, safeDecode(g.replace(/^[a-z]+:/, ""))])];
     if (extPick[sec] && !count.get(extPick[sec])) extPick[sec] = "";
     const cur = extPick[sec] || "";
-    bar.classList.toggle("hidden", chips.length < 2 && !cur);      // 只有一类时没什么可切的
-    bar.innerHTML = [["", t("全部"), items.length], ...chips.map(([g, l]) => [g, l, count.get(g)])]
+    const inner = [["", t("全部"), items.length], ...chips.map(([g, l]) => [g, l, count.get(g)])]
       .map(([g, l, n]) => `<button class="idx-chip${g === cur ? " on" : ""}" data-sec="${sec}" data-idx="${esc(g)}">${esc(l)}${g ? `<span>${n}</span>` : ""}</button>`).join("");
+    // 轮询期间标签/计数/选中通常没变：签名相同就别重建（横向滚动条的位置和焦点会被 innerHTML 清掉）
+    if (bar._html !== inner) {
+      bar._html = inner; bar.innerHTML = inner;
+      bar.classList.toggle("hidden", chips.length < 2 && !cur);    // 只有一类时没什么可切的
+    }
     for (const it of items) it.classList.toggle("hidden", !!cur && !it.dataset.tags.split(" ").includes(cur));
   }
   $("tab-ext").addEventListener("click", (e) => {
     const c = e.target.closest(".idx-chip"); if (!c) return;
     extPick[c.dataset.sec] = c.dataset.idx; renderIdx(c.dataset.sec);
+    if (c.dataset.sec === "comp") syncCatalog();
   });
   // 节头照设计稿：图标块 + 标题，下面一句说明（原来是节里第一行小字，挪进标题里）；节不再折叠，靠顶上的分区导航跳
   for (const d of document.querySelectorAll("#tab-ext details.ext-sec")) {
@@ -152,7 +207,7 @@
   }
 
   // ── 可选组件（浏览器组件 = 无头 Chromium）：下载 → 校验 → 换进工具包，进度靠轮询 ──
-  let compTimer = 0, compLoad = 0;
+  let compTimer = 0, compLoad = 0, compHasItems = false;
   const compRemoving = new Set();
   const compRemovalHint = () => '<span class="tiny muted" role="status">' + esc(t("正在卸载，这一步不能取消，请等待完成")) + "</span>";
   // 只有 zh / en 两份：中文界面（简繁都算）用 zh，其它语言一律用 en
@@ -165,7 +220,7 @@
   function extSub() { setPageSub("ext", [ext.nMod ? t("{n} 个模块", { n: ext.nMod }) : "", ext.nComp ? t("{n} 个组件", { n: ext.nComp }) : ""].filter(Boolean).join(" · ")); }
   // 分类的颜色和图标（卡片左上角）
   const CAT_LOOK = { gpu: ["#c96442", "cube"], cad: ["#c96442", "cube"], media: ["#b5532f", "play"], office: ["#2f6aa8", "book"], science: ["#7650c0", "gauge"],
-    eda: ["#9a6a00", "bolt"], ai: ["#3d7a2a", "spark"], dev: ["#5d594f", "tool"], net: ["#2f6aa8", "globe"], other: ["#5d594f", "puzzle"] };
+    eda: ["#9a6a00", "bolt"], ai: ["#3d7a2a", "spark"], dev: ["#5d594f", "tool"], net: ["#2f6aa8", "globe"], mcp: ["#7650c0", "plug"], other: ["#5d594f", "puzzle"] };
   // 存储条：工具包模块 + 组件占多少，盘里还剩多少
   function paintStorage() {
     const el = $("ext-storage"); if (!el) return;
@@ -177,27 +232,54 @@
       <div class="st-leg"><span><b class="sw" style="background:#c96442"></b>${t("工具包")} <span class="num">${GB(a)}</span></span><span><b class="sw" style="background:#2f6aa8"></b>${t("组件")} <span class="num">${GB(b)}</span></span>${ext.free != null ? `<span class="muted">${t("剩余")} <span class="num">${GB(ext.free)}</span></span>` : ""}</div>`;
   }
   // 组件节头的「检查更新」：强制重拉组件索引
-  $("comp-check").addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); loadComponents(true).then(() => toast(t("已检查组件更新"))); });
+  // 只在这次真查成了才说「已检查」：清单取不到报原因，被后来的刷新顶掉就不吭声（#177-10）
+  $("comp-check").addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    loadComponents(true).then((st) => {
+      if (st === "stale") return;
+      if (st && st.err) return toast(t("组件清单取不到：{msg}", { msg: st.err }), true);
+      toast(t("已检查组件更新"));
+    });
+  });
+  function pauseExtReads() {
+    clearTimeout(compTimer); clearTimeout(modTimer); clearTimeout(ghAuth.timer);
+    compLoad++; modLoad++; ghAuth.seq = (ghAuth.seq || 0) + 1;
+    pauseCatalog();
+    if (typeof dropReq === "function") for (const k of ["ext-plugins", "ext-skills", "ext-mcp", "ext-cmds"]) dropReq(k);
+  }
   async function loadComponents(refresh) {
+    if (!pageOn("ext")) return "stale";
     const request = ++compLoad;
     clearTimeout(compTimer);
-    const r = await api("/api/components" + (refresh ? "?refresh=" + (refresh === true ? 1 : refresh) : "")).catch((e) => ({ supported: true, items: [], indexError: e.message }));
+    let netErr = null;
+    const raw = await api("/api/components" + (refresh ? "?refresh=" + (refresh === true ? 1 : refresh) : "")).catch((e) => { netErr = e; return null; });
+    if (request !== compLoad || !pageOn("ext")) return "stale";
+    // 并发下载时若瞬时撞上 502 / 抖动，且列表已在屏幕上：保留现有卡片和进度条，1.5s 后自动重试（下载中点强刷也要续约下载轮询）
+    if (netErr && compHasItems) {
+      if (refresh !== true || compMoving) compTimer = setTimeout(() => { if (request === compLoad && pageOn("ext")) loadComponents(); }, 1500);
+      return { err: netErr.message };
+    }
+    const r = raw || { supported: true, items: [], indexError: netErr ? netErr.message : "" };
+    const compOff = new Set((await extOffNow()).comp || []);
     // 完成后的刷新比卸载中的轮询新；旧响应不能把已恢复的卡片盖回去。
-    if (request !== compLoad) return;
+    if (request !== compLoad || !pageOn("ext")) return "stale";
+    const outcome = { err: r.indexError || "" };
     $("comp-field").classList.toggle("hidden", !r.supported);
-    if (!r.supported) return loadGhField();
+    if (!r.supported) { compHasItems = false; syncCatalog(); return loadGhField(); }
+    if ((r.items || []).length) compHasItems = true;
+    else if (!r.indexError) compHasItems = false;
     const box = $("comp-list");
     const btn = (c, id, label) => `<button data-c="${c}" data-id="${esc(id)}">${label}</button>`;
     const html = (r.items || []).map((c) => {
       if (compRemoving.has(c.id)) c = { ...c, state: "removing", progress: null };
       const name = esc(pickLang(c.name) || c.id), pr = c.progress;
       const size = c.available ? t("下载约 {a}，装好后约 {b}", { a: MB(c.bytes), b: MB(c.installed) }) : "";
-      const st = {
+      const st = c.state === "outdated" && !c.available ? t("工具包更新过，暂无适配版本") : ({
         absent: c.available ? t("未安装") : t("暂无适配当前工具包的版本"),
         downloading: t("下载中"), verifying: t("校验中"), installing: t("正在装进工具包…"), removing: t("正在卸载…"), configuring: t("正在配置…请等待完成"), "fetching-models": t("正在读取模型清单…"),
         ok: t("已安装"), update: t("有新版本"), outdated: t("工具包已更新，需要重新安装"),
         damaged: t("安装不完整，需要重新安装"), error: t("安装失败"),
-      }[c.state] || c.state;
+      }[c.state] || c.state);
       // 依赖没装齐：安装按钮置灰，下面写明要先装哪个；只限骁龙的组件在别家 SoC 上干脆不给装
       const miss = (c.requires || []).filter((d) => !d.ok).map((d) => esc(pickLang(d.name) || d.id));
       const gpuOnly = c.needs && (c.needs.gpu === "adreno" || c.needs.gpu === "mali") ? c.needs.gpu : "";
@@ -212,9 +294,15 @@
       let bar = "";
       if (pr && pr.total) {
         const pct = Math.min(100, (pr.done / pr.total) * 100).toFixed(1);
-        bar = '<div class="comp-bar"><i style="width:' + pct + '%"></i></div><div class="tiny">' + MB(pr.done) + " / " + MB(pr.total) + (pr.via ? " · " + t("来自 {src}", { src: esc(pr.via) }) : "") + "</div>";
+        // installing 阶段的 done/total 是文件数，别再当字节显示成 0.0 MB（复核 P2-12）
+        const amt = pr.files ? pr.done + " / " + pr.total + " " + t("个文件") : MB(pr.done) + " / " + MB(pr.total);
+        bar = '<div class="comp-bar"><i style="width:' + pct + '%"></i></div><div class="tiny">' + amt + (pr.via ? " · " + t("来自 {src}", { src: esc(pr.via) }) : "") + "</div>";
       }
-      const ver = c.installedVersion || c.version;
+      // 已装和待装不是同一个版本时两个都写出来：以前只显示已装版本，点「更新」之前看不到会升到哪一版，
+      // 被回放的旧索引推着「更新」也无从察觉（0.6.9 审计 195-V.1）
+      const ver = c.installedVersion && c.version && c.installedVersion !== c.version
+        ? c.installedVersion + " → " + c.version
+        : (c.installedVersion || c.version);
       const meta = "<span>" + esc(st) + "</span>" + (ver ? "<span>" + esc(ver) + "</span>" : "") +
         (size && c.state !== "ok" ? "<span>" + esc(size) + "</span>" : "") +
         // 社区组件标出来；没有真机验证记录的再加一个提醒
@@ -225,11 +313,13 @@
           : "<span>" + (gpuOnly === "mali" ? t("Mali 专用") : t("骁龙专用")) + "</span>") : "");
       let desc = '<div class="tiny ext-desc">' + esc(pickLang(c.desc)) + "</div>";
       if (c.error) desc += '<div class="tiny err">' + esc(c.error) + "</div>";
+      // 没有对应构建时说明原因，并给「检查更新」：索引可能还没拉到（0.6.10 审计 195-I.7）
+      if (c.state === "outdated" && !c.available) desc += '<div class="tiny warn">' + t("工具包更新过，组件库里暂时没有适配当前工具包的版本；先更新工具包，或点「检查更新」重新拉一次清单。") + "</div>";
       if (miss.length && c.state !== "ok") desc += '<div class="tiny warn">' + t("要先装：{names}", { names: listOf(miss) }) + "</div>";
-      if (webUrl(c.homepage) && c.state !== "ok") desc += '<div class="tiny"><a class="weblink" href="' + esc(c.homepage) + '">' + esc(c.homepage) + "</a></div>";
+      if (webUrl(c.homepage) && c.state !== "ok") desc += '<div class="tiny"><a class="weblink" href="' + esc(c.homepage) + '" target="_blank" rel="noopener noreferrer">' + esc(c.homepage) + "</a></div>";
       if (c.state === "ok" && c.bin.length) desc += '<div class="tiny">' + t("命令：") + " " + c.bin.map((b) => "<code>" + esc(b) + "</code>").join(" ") + "</div>";
       if (c.id === "gh" && c.state === "ok") desc += '<div class="gh-auth" id="gh-auth">' + ghAuth.html + "</div>";
-      if (c.id === "llama-cpp" && c.state === "ok") desc += '<details class="llm-dl" id="llm-dl"' + (llmDl.open ? " open" : "") + "><summary>" + t("下载模型") + '</summary><div id="llm-dl-body">' + llmDl.html + "</div></details>";
+      if (c.id === "llama-cpp" && c.state === "ok") desc += '<details class="llm-dl" id="llm-dl"><summary>' + t("下载模型") + '</summary><div id="llm-dl-body"></div></details>';
       const used = (c.usedBy || []).map((d) => esc(pickLang(d.name) || d.id));
       const cat = c.category && CAT()[c.category] ? c.category : "other";
       const tags = ["cat:" + cat];
@@ -247,52 +337,97 @@
       else if (c.state === "absent" && c.available) cbtn = btn("install", c.id, ei("download") + MB(c.bytes)).replace("<button ", '<button class="btn sm ghost" ');
       else if (c.state === "downloading" || c.state === "verifying") cbtn = btn("cancel", c.id, t("取消")).replace("<button ", '<button class="btn sm ghost" ');
       else if (c.state === "ok") {
-        if (c.id === "openai-bridge") cbtn = btn("configure", c.id, t("配置")).replace("<button ", '<button class="btn sm ghost" ');
+        // 停用放最前：「配置」要紧挨着「卸载」（组件卡测试约定的顺序）
+        const isOff = compOff.has(c.id);
+        cbtn = btn("toggle", c.id, isOff ? t("启用") : t("停用")).replace("<button ", `<button class="btn sm ghost" data-on="${isOff ? 1 : 0}" title="${esc(OFF_TIP())}" `);
+        if (c.id === "openai-bridge") cbtn += btn("configure", c.id, t("配置")).replace("<button ", '<button class="btn sm ghost" ');
         cbtn += btn("remove", c.id, t("卸载")).replace("<button ", '<button class="btn sm ghost" ');
       } else if (["update", "outdated", "damaged", "error"].includes(c.state)) {
         if (c.available) cbtn += btn("install", c.id, ei("download") + (c.state === "update" ? t("更新") : t("重新安装"))).replace("<button ", '<button class="btn sm" ');
         if (c.installedVersion) cbtn += btn("remove", c.id, t("卸载")).replace("<button ", '<button class="btn sm ghost" ');
+        // 索引里没有对应构建时没有安装按钮，至少给个重新拉清单的入口（0.6.10 审计 195-I.7）
+        if (c.state === "outdated" && !c.available) cbtn += btn("reindex", c.id, t("检查更新")).replace("<button ", '<button class="btn sm ghost" ');
       }
       const live = (c.id === "gh" && c.state === "ok") || (c.id === "llama-cpp" && c.state === "ok") ? desc.slice(desc.indexOf(c.id === "gh" ? '<div class="gh-auth"' : '<details class="llm-dl"')) : "";
       const more = (live ? desc.slice(0, desc.length - live.length) : desc) + '<div class="it-meta">' + meta + "</div>";
       const warn = (c.error ? '<div class="tiny err">' + esc(c.error) + "</div>" : "") + (miss.length && c.state !== "ok" ? '<div class="tiny warn">' + t("要先装：{names}", { names: listOf(miss) }) + "</div>" : "");
-      return (`<div class="item ccard${c.unsupported && !["ok", "removing", "configuring", "fetching-models"].includes(c.state) ? " dim" : ""}" data-tags="${esc(tags.join(" "))}">
+      return (`<div class="item ccard${c.unsupported && !["ok", "removing", "configuring", "fetching-models"].includes(c.state) ? " dim" : ""}" data-comp="${esc(c.id)}" data-tags="${esc(tags.join(" "))}">
         <div class="cc-top"><span class="icobox" style="--c:${cc}">${ei(ci)}</span><div class="grow"><b>${name}</b><div class="mono muted">${esc(ver || "")}${ver ? " · " : ""}${MB(c.state === "ok" ? c.installed : c.bytes)}</div></div>${c.verified ? `<span class="vmark" title="${esc(t("真机验证过"))}">${ei("shield")}</span>` : ""}</div>
         ${warn}${bar}${live}<div class="it-more">${more}</div>
         <div class="cc-foot">${sdot(dotSt, dotL)}<span class="cc-btns">${cbtn}</span></div></div>`)
-        .replace(" data-c=\"install\"", " data-c=\"install\"" + (c.verified ? "" : " data-unverified=\"1\"") + (miss.length ? " disabled" : ""))
-        .replace(" data-c=\"remove\"", " data-c=\"remove\"" + (used.length ? ' data-usedby="' + listOf(used) + '"' : ""));
+        .replace(" data-c=\"install\"", () => " data-c=\"install\"" + (c.verified ? "" : " data-unverified=\"1\"") + (miss.length ? " disabled" : ""))
+        .replace(" data-c=\"remove\"", () => " data-c=\"remove\"" + (used.length ? ' data-usedby="' + listOf(used) + '"' : ""));
     }).join("");
-    box.innerHTML = (r.allowUnsigned ? '<div class="tiny err">' + esc(t("组件签名检查已关闭（网关带了测试开关启动）")) + "</div>" : "") +
+    const next = (r.allowUnsigned ? '<div class="tiny err">' + esc(t("组件签名检查已关闭（网关带了测试开关启动）")) + "</div>" : "") +
       (html || '<div class="tiny">' + (r.indexError ? t("组件清单取不到：{msg}", { msg: esc(r.indexError) }) : t("暂时没有可装的组件。")) + "</div>") +
       (html && r.indexError ? '<div class="tiny err">' + t("部分组件清单取不到：{msg}", { msg: esc(r.indexError) }) + "</div>" : "") +
-      (r.indexError ? '<div class="it-acts"><button class="btn ghost sm" data-c="reindex">' + t("重试") + "</button></div>" : "");
+      (r.indexError ? '<div class="it-acts"><button class="btn ghost sm" data-c="' + (netErr ? "retry" : "reindex") + '">' + t("重试") + "</button></div>" : "");
+    const changed = box._html !== next;
+    if (changed) {
+      const opened = new Set([...box.querySelectorAll(".ccard.open")].map((c) => c.dataset.comp));
+      // live 区（GitHub 登录状态、模型下载面板）是缓存外原地更新的：整块重画会把它们打回初始值，
+      // 记下来写回，别让用户在 #llm-url 里的输入和展开态被一秒一次的轮询吞掉
+      const gh = $("gh-auth"), dl = box.querySelectorAll("#llm-dl")[0], ghHtml = gh ? gh.innerHTML : null;
+      const active = document.activeElement, activeId = active && active.id && box.contains(active) ? active.id : null;
+      box.innerHTML = next; box._html = next;
+      // 进度更新可以换卡片，用户刚展开的说明不能每秒被收回去。
+      for (const c of box.querySelectorAll(".ccard")) if (opened.has(c.dataset.comp)) c.classList.add("open");
+      if (ghHtml != null && $("gh-auth")) $("gh-auth").innerHTML = ghHtml;
+      if (dl && $("llm-dl")) $("llm-dl").replaceWith(dl);
+      if (activeId && box.querySelector("#" + activeId)) box.querySelector("#" + activeId).focus();
+    }
     $("comp-count").textContent = (r.items || []).length || "";
     ext.nComp = (r.items || []).length; extSub();
     ext.compBytes = (r.items || []).filter((c) => c.installedVersion || c.state === "ok").reduce((s, c) => s + (c.installed || 0), 0); paintStorage();
     renderIdx("comp", [["inst", t("已装")], ["upd", t("要更新")], ...Object.entries(CAT()).map(([k, v]) => ["cat:" + k, v])]);
-    if ($("gh-auth")) loadGhAuth(refresh);
-    if ($("llm-dl")) {
-      $("llm-dl").addEventListener("toggle", () => { llmDl.open = $("llm-dl").open; if (llmDl.open) loadLlmDl(); });
-      if (llmDl.open) loadLlmDl();
-    }
+    if ($("gh-auth")) loadGhAuth(refresh === true);
+    syncCatalog();
     // 有在跑的就一秒刷一次；抽屉关了 / 换了页签就停
-    if ((compRemoving.size || (r.items || []).some((c) => c.progress || ["removing", "configuring", "fetching-models"].includes(c.state))) && pageOn("ext"))
-      compTimer = setTimeout(loadComponents, 1000);
+    compMoving = !!(compRemoving.size || (r.items || []).some((c) => c.progress || ["removing", "configuring", "fetching-models"].includes(c.state)));
+    if (compMoving && pageOn("ext"))
+      compTimer = setTimeout(() => { if (request === compLoad && pageOn("ext")) loadComponents(); }, 1000);
+    // 首开撞上瞬时 502 / 网关抖动：1.5 秒后自动拉一次缓存列表，不用干等手动刷新
+    else if (netErr && pageOn("ext"))
+      compTimer = setTimeout(() => { if (request === compLoad && pageOn("ext")) loadComponents(); }, 1500);
     // 先显示的是上回存下的列表、网关还在后台拉新索引：两秒后再要一次，拉完自然停
     else if (r.refreshing && pageOn("ext"))
-      compTimer = setTimeout(loadComponents, 2000);
+      compTimer = setTimeout(() => { if (request === compLoad && pageOn("ext")) loadComponents(); }, 2000);
+    return outcome;
   }
 
   // ── 自定义组件：用户自己导入 Linux arm64 程序。选文件 → 网关分析（ELF 类型、缺的库）→ 勾要用的命令 → 安装（补库、写入口和技能）──
-  const cust = { rep: null, busy: false };
+  const cust = { rep: null, busy: false, installing: false };
+  // 分析结果记在本机：刷新、重开应用后接回向导，网关那边暂存的还能装、能取消（网关一小时后自己清，#177-4）
+  const CUST_KEY = "cc.custStage", CUST_TTL = 55 * 60e3;
+  function custSave() {
+    try { if (cust.rep) localStorage.setItem(CUST_KEY, JSON.stringify({ at: Date.now(), rep: cust.rep })); else localStorage.removeItem(CUST_KEY); } catch {}
+  }
+  function custRestore() {
+    if (cust.rep || cust.busy) return;
+    try {
+      const j = JSON.parse(localStorage.getItem(CUST_KEY) || "null");
+      if (j && j.rep && Date.now() - j.at < CUST_TTL) { cust.rep = j.rep; renderCustomWiz(); } else localStorage.removeItem(CUST_KEY);
+    } catch {}
+  }
   const cpost = (p, body) => api(p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
   const KIND = () => ({ glibc: t("Linux 程序（glibc）"), bionic: t("安卓原生程序"), static: t("静态程序"), script: t("脚本"),
     musl: "musl", unsupported: t("跑不了") });
   async function loadCustom() {
-    const r = await api("/api/custom").catch(() => ({ supported: false }));
-    $("custom-field").classList.toggle("hidden", !r.supported);
-    if (!r.supported) return;
+    const ok = extLatest("ext-custom");
+    // 读失败不能当成「这个版本没有自定义组件」把整节藏掉（195-N.4 / X.2）
+    const r = await api("/api/custom").catch((e) => ({ supported: true, error: e.message, items: [] }));
+    if (!ok()) return;
+    if (r.ok === false && !r.error) r.error = r.message || "?";
+    $("custom-field").classList.remove("hidden");
+    if (r.error) {
+      if ($("custom-list").querySelector(".item")) return toast(t("自定义组件列表读取失败：{msg}", { msg: r.error }), true);
+      $("custom-count").textContent = "—";
+      $("custom-list").innerHTML = '<div class="tiny err">' + esc(t("自定义组件列表读取失败：{msg}", { msg: r.error })) + '</div><div class="it-acts"><button class="btn ghost sm" id="custom-retry">' + t("重试") + "</button></div>";
+      $("custom-retry").onclick = () => loadCustom();
+      return;
+    }
+    if (!r.supported) { $("custom-field").classList.add("hidden"); return; }
+    custRestore();
     $("custom-count").textContent = (r.items || []).length || "";
     $("custom-list").innerHTML = (r.items || []).map((c) => {
       const cmds = c.entries.map((e) => "<code>" + esc(e.cmd) + "</code>" + (e.ok ? "" : ' <span class="warn">' + t("入口丢了") + "</span>") +
@@ -308,7 +443,11 @@
   }
   async function customAnalyze(file, pathStr) {
     if (cust.busy) return;
+    // 正在装上一份：装完的回执会收起向导，这时开始新的一份会被它一起清掉（#177-5）
+    if (cust.installing) return toast(t("正在安装，装完再分析下一个"), true);
     cust.busy = true;
+    // 上一份分析了没装：先让网关丢掉它的暂存，别占着磁盘等一小时
+    if (cust.rep) { cpost("/api/custom/discard", { stage: cust.rep.stage }).catch(() => {}); cust.rep = null; custSave(); }
     const wiz = $("custom-wiz");
     wiz.innerHTML = '<div class="tiny">' + (file ? t("正在上传并分析 {name}…", { name: esc(file.name) }) : t("正在分析…")) + "</div>";
     try {
@@ -316,7 +455,7 @@
         ? await fetch("/api/custom/upload?name=" + encodeURIComponent(file.name || "program"), { method: "POST", body: file }).then((x) => x.json())
         : await cpost("/api/custom/analyze", { path: pathStr });
       if (!r.ok) { wiz.innerHTML = '<div class="tiny err">' + esc(r.message || "") + "</div>"; return; }
-      cust.rep = r; renderCustomWiz();
+      cust.rep = r; custSave(); renderCustomWiz();
     } catch (e) { wiz.innerHTML = '<div class="tiny err">' + esc(e.message) + "</div>"; }
     finally { cust.busy = false; }
   }
@@ -326,7 +465,7 @@
     const ok = new Set(["glibc", "bionic", "static", "script"]);
     const rows = r.programs.map((p, i) => {
       const can = ok.has(p.kind);
-      const clash = p.clash === "toolkit" ? t("工具包里已有同名命令，换个名字") : p.clash === "custom" ? t("别的自定义组件占了这个名字") : p.clash === "bad" ? t("改个名字（只能用字母、数字和 ._+-）") : "";
+      const clash = p.clash === "toolkit" ? t("工具包里已有同名命令，换个名字") : p.clash === "system" ? t("系统或 cccodroid 自带同名命令，换个名字") : p.clash === "custom" ? t("别的自定义组件占了这个名字") : p.clash === "busy" ? t("另一个组件正在安装这个名字，稍后再试或换个名字") : p.clash === "bad" ? t("改个名字（只能用字母、数字和 ._+-）") : "";
       return '<div class="cu-prog' + (can ? "" : " dim") + '" data-i="' + i + '">' +
         '<label class="cu-row"><input type="checkbox" class="cu-on"' + (can ? "" : " disabled") + (can && p.suggest && !p.clash ? " checked" : "") + "> <code>" + esc(p.rel) + "</code>" +
         ' <span class="tiny">' + esc(KIND()[p.kind] || p.kind) + "</span></label>" +
@@ -355,7 +494,7 @@
   $("custom-field").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-cu]"); if (!b || b.disabled) return;
     const a = b.dataset.cu;
-    if (a === "discard") { if (cust.rep) cpost("/api/custom/discard", { stage: cust.rep.stage }).catch(() => {}); cust.rep = null; return renderCustomWiz(); }
+    if (a === "discard") { if (cust.installing) return; if (cust.rep) cpost("/api/custom/discard", { stage: cust.rep.stage }).catch(() => {}); cust.rep = null; custSave(); return renderCustomWiz(); }
     if (a === "install") {
       const r = cust.rep, entries = [];
       for (const d of document.querySelectorAll("#custom-wiz .cu-prog")) {
@@ -365,11 +504,13 @@
       }
       if (!entries.length) return toast(t("至少选一个要用的命令"), true);
       b.disabled = true; b.textContent = r.fixable.length ? t("正在补库并安装…") : t("正在安装…");
+      cust.installing = true;
       const x = await cpost("/api/custom/install", { stage: r.stage, id: $("cu-id").value.trim(), name: $("cu-name").value.trim(), desc: $("cu-desc").value.trim(), entries })
-        .catch((err) => ({ ok: false, message: err.message }));
+        .catch((err) => ({ ok: false, message: err.message })).finally(() => { cust.installing = false; });
       if (!x.ok) { b.disabled = false; b.textContent = t("安装"); return toast(t("失败：{msg}", { msg: x.message || "" }), true); }
-      cust.rep = null; renderCustomWiz();
+      if (cust.rep === r) { cust.rep = null; custSave(); renderCustomWiz(); }
       toast(x.unresolved && x.unresolved.length ? t("已安装，但还缺 {n} 个库", { n: x.unresolved.length }) : t("已安装，Claude 和终端里都能用了"), !!(x.unresolved && x.unresolved.length));
+      loadExtSkills();   // 自定义组件会生成一个技能：同页的技能列表跟着刷新（195-J.9）
       return loadCustom();
     }
     if (a === "remove") {
@@ -378,6 +519,7 @@
       b.disabled = true;
       const x = await cpost("/api/custom/remove", { id: b.dataset.id }).catch((err) => ({ ok: false, message: err.message }));
       toast(x.ok ? t("已卸载") : t("失败：{msg}", { msg: x.message || "" }), !x.ok);
+      if (x.ok) loadExtSkills();   // 它的技能也一起删了（195-J.9）
       return loadCustom();
     }
     if (a === "try") {
@@ -391,10 +533,38 @@
   });
 
   // ── llama-cpp 组件下的「下载模型」子卡：内置目录按家族折叠（网关里固定 sha256），一键下载 / 取消 / 删除；也能贴 .gguf 直链 ──
-  const llmDl = { open: false, html: "", timer: 0, fam: new Set(), items: new Map(), big: 6, url: "" };
-  async function loadLlmDl() {
+  const llmDl = { visible: false, visit: 0, timer: 0, fam: new Set(), items: new Map(), big: 6, url: "" };
+  function catalogOpen() {
+    const dl = $("llm-dl");
+    return !!dl?.open && pageOn("ext") && !$("comp-field").classList.contains("hidden") && !dl.closest(".ccard")?.classList.contains("hidden");
+  }
+  function pauseCatalog() {
     clearTimeout(llmDl.timer);
-    const r = await api("/api/local/catalog").catch((e) => ({ items: [], err: e.message }));
+    llmDl.visible = false;
+    llmDl.visit++;
+  }
+  function syncCatalog() {
+    if (!catalogOpen()) { if (llmDl.visible) pauseCatalog(); return; }
+    if (!llmDl.visible) { llmDl.visible = true; loadLlmDl(); }
+  }
+  // toggle 不冒泡；用捕获监听真实详情节点，组件父卡更新不再触发目录读取。
+  $("tab-ext").addEventListener("toggle", (e) => { if (e.target.id === "llm-dl" && e.target === $("llm-dl")) syncCatalog(); }, true);
+  function loadLlmDl(changed = false) {
+    if (changed) llmDl.visit++;
+    const visit = llmDl.visit, live = () => catalogOpen() && visit === llmDl.visit;
+    return viewRead("llm-catalog", visit, live, async () => {
+      clearTimeout(llmDl.timer);
+      let netErr = null;
+      const r = await api("/api/local/catalog").catch((e) => { netErr = e; return { items: [], err: e.message }; });
+      if (!live()) return;
+      if (netErr && llmDl.items && llmDl.items.size > 0) {
+        if (llmDl.wasBusy) llmDl.timer = setTimeout(() => { if (live()) loadLlmDl(); }, 1500);
+        return;
+      }
+      paintCatalog(r, live);
+    });
+  }
+  function paintCatalog(r, live) {
     const GB = (n) => (n / 1073741824).toFixed(1) + " GB";
     const TAG = { think: t("会先思考"), code: t("偏写代码") };
     llmDl.big = r.big || 6;
@@ -423,7 +593,7 @@
     const fams = [];
     for (const m of r.items || []) if (!m.custom && !fams.includes(m.fam)) fams.push(m.fam);
     const custom = (r.items || []).filter((m) => m.custom);
-    llmDl.html = '<div class="tiny dim">' + t("模型放在 /sdcard/cccodroid/models，下好后到 设置 → 模型服务 → 端侧小模型 使用。本机内存 {ram} GB。都是 Q4_K_M 量化；手机上 1–4B 比较实用，超过 6B 会很慢。", { ram: r.ram || "?" }) + "</div>" +
+    const html = '<div class="tiny dim">' + t("存放在 /sdcard/cccodroid/models（Q4_K_M 量化），下载后在「设置 → 接口与型号」启用。本机内存 {ram} GB，建议选 1–4B。", { ram: r.ram || "?" }) + "</div>" +
       (r.err ? '<div class="tiny err">' + esc(r.err) + "</div>" : "") +
       fams.map((f) => {
         const list = r.items.filter((m) => !m.custom && m.fam === f);
@@ -441,18 +611,19 @@
       const typing = document.activeElement && document.activeElement.id === "llm-url";
       // 正打字的输入框原地不动，只换它前面的节点：把聚焦的元素挪到新位置，多数 WebView 上会丢焦点、收输入法（审查 F9）
       if (typing) {
-        const box = document.createElement("div"); box.innerHTML = llmDl.html; box.querySelector(".llm-url").remove();
+        const box = document.createElement("div"); box.innerHTML = html; box.querySelector(".llm-url").remove();
         const keep = body.querySelector(".llm-url");
         for (const x of [...body.childNodes]) if (x !== keep) x.remove();
         keep.before(...box.childNodes);
       }
-      else body.innerHTML = llmDl.html;
+      else body.innerHTML = html;
       body.querySelectorAll(".llm-fam").forEach((d) => d.addEventListener("toggle", () => { d.open ? llmDl.fam.add(d.dataset.fam) : llmDl.fam.delete(d.dataset.fam); }));
-      const inp = $("llm-url"); if (inp) inp.addEventListener("input", () => { llmDl.url = inp.value; });
+      // 正打字的输入框是原地保留的：每次轮询都 addEventListener 会越积越多（195-6.04）
+      const inp = $("llm-url"); if (inp) inp.oninput = () => { llmDl.url = inp.value; };
     }
     const busy = (r.items || []).some((m) => m.job && m.job.phase !== "error");
-    if (busy && llmDl.open && $("llm-dl") && pageOn("ext"))
-      llmDl.timer = setTimeout(loadLlmDl, 1000);
+    llmDl.wasBusy = busy;
+    if (busy) llmDl.timer = setTimeout(() => { if (live()) loadLlmDl(); }, 1000);
   }
   $("tab-ext").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-lm]");
@@ -470,26 +641,38 @@
     if (!r.ok) toast(t("失败：{msg}", { msg: r.message || "" }), true);
     else if (op === "url") llmDl.url = "";
     if (op === "url" && $("llm-url")) $("llm-url").blur();
-    loadLlmDl();
+    loadLlmDl(true);
   });
 
   // ── gh 登录卡：设备码流程。令牌只在 gh 自己那儿，网关只回账号名与状态 ──
-  const ghAuth = { html: "", at: 0, timer: 0, polling: false };
+  const ghAuth = { html: "", at: 0, timer: 0, polling: false, seq: 0 };
   // 没有组件系统的地方（开发端）：gh 在 PATH 里就单独给一张 GitHub 卡片，登录卡同一套
   async function loadGhField() {
+    const visit = pageVisit;
     const st = await api("/api/gh/auth").catch(() => null);
+    if (!pageVisible("ext", visit)) return;
     $("gh-field").classList.toggle("hidden", !(st && st.installed));
     if (!st || !st.installed) return;
     $("gh-field-box").innerHTML = '<div class="item"><div class="it-title">GitHub CLI（gh）</div><div class="gh-auth" id="gh-auth">' + ghAuth.html + "</div></div>";
-    loadGhAuth(true);
+    loadGhAuth(true, st);
   }
-  async function loadGhAuth(force) {
+  async function loadGhAuth(force, data) {
+    const visit = pageVisit, live = () => pageVisible("ext", visit);
+    if (!live()) return;
     clearTimeout(ghAuth.timer);
     // 组件列表下载时一秒刷一次，gh auth status 要联网验令牌，别跟着每秒跑
     if (!force && !ghAuth.polling && Date.now() - ghAuth.at < 30000) return;
+    const my = ++ghAuth.seq;
     ghAuth.at = Date.now();
-    const r = await api("/api/gh/auth").catch((e) => ({ installed: true, accounts: [], error: e.message }));
-    const j = r.job, wasPolling = ghAuth.polling;
+    let netErr = null;
+    const r = data || await api("/api/gh/auth").catch((e) => { netErr = e; return { installed: true, accounts: [], error: e.message }; });
+    if (!live() || my !== ghAuth.seq) return;
+    const wasPolling = ghAuth.polling;
+    if (netErr && (wasPolling || ghAuth.html)) {
+      if (wasPolling && $("gh-auth")) ghAuth.timer = setTimeout(() => { if (live() && my === ghAuth.seq) loadGhAuth(); }, 2000);
+      return;
+    }
+    const j = r.job;
     ghAuth.polling = !!j && ["starting", "waiting"].includes(j.state);
     if (wasPolling && j && j.state === "done") toast(j.git ? t("GitHub 已登录，git 推送已配好") : t("GitHub 已登录，但 git 凭据没配上，可在终端运行 gh auth setup-git"), !j.git);
     let h = "";
@@ -514,15 +697,16 @@
     ghAuth.html = h;
     const box = $("gh-auth");
     if (box) box.innerHTML = h;
-    if (ghAuth.polling && box && pageOn("ext"))
-      ghAuth.timer = setTimeout(loadGhAuth, 2000);
+    if (ghAuth.polling && box) ghAuth.timer = setTimeout(() => { if (live()) loadGhAuth(); }, 2000);
   }
 
   async function loadExtPlugins() {
+    const ok = extLatest("ext-plugins");
     const box = $("ext-plugins");
     let r;
-    try { r = await api("/api/ext/plugins"); } catch (e) { box.innerHTML = `<div class="tiny">${esc(e.message)}</div>`; return; }
-    if (r.ok === false) { box.innerHTML = `<div class="tiny">${esc(r.message)}</div>`; return; }
+    try { r = await api("/api/ext/plugins"); } catch (e) { if (!ok()) return; if (box.querySelector(".item")) return toast(e.message, true); box.innerHTML = `<div class="tiny">${esc(e.message)}</div>`; return; }
+    if (!ok()) return;
+    if (r.ok === false) { if (box.querySelector(".item")) return toast(r.message || "?", true); box.innerHTML = `<div class="tiny">${esc(r.message)}</div>`; return; }
     $("ext-p-count").textContent = r.installed.length;
     box.innerHTML = r.installed.length ? r.installed.map((p) => extItem(
       esc(p.id.split("@")[0]) + (p.enabled ? "" : ` <span class="badge">${t("已停用")}</span>`),
@@ -538,7 +722,8 @@
     // 翻页在途再点「再显示」：两次都按同一个 offset 取，同一页追加两遍、最后一页反而没取（审查 F-003）
     if (more && ext.busy) return;
     // 连着搜两个词，慢的那个迟到不许盖掉新词的结果（审查 F-004）；新搜索也让在途的翻页作废
-    if (!more) { latest("plugcat"); ext.busy = false; ext.offset = 0; ext.q = $("ext-p-q").value.trim(); box.innerHTML = `<div class="tiny">${t("正在拉取插件目录…")}</div>`; }
+    // 新搜索清掉分类筛选：否则选了「已启用 / 某个市场」后搜别的，结果全被旧筛选藏起来（195-J.2）
+    if (!more) { latest("plugcat"); ext.busy = false; ext.offset = 0; extPick.plugin = ""; ext.q = $("ext-p-q").value.trim(); box.innerHTML = `<div class="tiny">${t("正在拉取插件目录…")}</div>`; }
     const n = LATEST.plugcat, ok = () => LATEST.plugcat === n;
     if (more) ext.busy = true;
     let r;
@@ -567,39 +752,77 @@
     if (r.needConfirm) {
       if (confirm(t("这个插件安装时要在本机执行下面这条命令，确认是你信任的来源再继续：\n\n{cmd}", { cmd: r.command }))) {
         r = await post("/api/ext/plugins/install", { id, accept: r.sha256 }).catch((e) => ({ ok: false, message: e.message }));
-      } else r = { ok: false, message: t("已取消") };
+      } else {
+        // 用户自己点的取消不是「安装失败」（195-J.12）
+        toast(t("已取消"));
+        btn.disabled = false; btn.textContent = t("安装");
+        return;
+      }
     }
     if (r.ok) { toast(t("已安装 {name}，下一条消息生效", { name: id.split("@")[0] })); btn.closest(".item").remove(); loadExtPlugins(); }
     else { toast(t("安装失败：{msg}", { msg: r.message || "" }), true); btn.disabled = false; btn.textContent = t("安装"); }
   }
 
   async function loadExtMarkets() {
-    const r = await api("/api/ext/marketplaces").catch(() => ({ items: [] }));
+    const ok = extLatest("ext-markets");
+    // 读失败要报错，不能画成「只有内置的官方目录」（195-N.4 / X.2）
+    const r = await api("/api/ext/marketplaces").catch((e) => ({ items: [], err: e.message }));
+    if (!ok()) return;
+    if (r.ok === false) r.err = r.err || r.message || "?";
+    if (r.err) {
+      if ($("ext-markets").querySelector(".item")) return toast(t("插件市场读取失败：{msg}", { msg: r.err }), true);
+      $("ext-markets").innerHTML = `<div class="tiny err">${esc(t("插件市场读取失败：{msg}", { msg: r.err }))}</div><div class="it-acts"><button class="btn ghost sm" data-x="market-retry">${t("重试")}</button></div>`;
+      return;
+    }
     $("ext-markets").innerHTML = (r.items || []).map((m) => extItem(esc(m.name), `<span>${esc(m.source)}</span>`,
       `<button data-x="market-rm" data-id="${esc(m.name)}">${t("移除")}</button>`)).join("")
       || `<div class="tiny">${t("只有内置的官方目录。可以添加别的插件市场（GitHub 仓库或网址）。")}</div>`;
   }
 
   async function loadExtSkills() {
+    const ok = extLatest("ext-skills");
     // 读失败不能显示成「还没有技能」、计数 0（审查 F-007）
     const r = await api("/api/ext/skills").catch((e) => ({ items: [], err: e.message || "?" }));
+    if (!ok()) return;
+    if (r.ok === false) r.err = r.message || "?";   // 200 + {ok:false}（195-X.2）
     if (r.err) {
+      if ($("ext-skills").querySelector(".item")) return toast(t("技能列表读取失败：{msg}", { msg: r.err }), true);
       $("ext-s-count").textContent = "—";
       $("ext-skills").innerHTML = `<div class="tiny err">${esc(t("技能列表读取失败：{msg}", { msg: r.err }))}</div><div class="it-acts"><button class="btn ghost sm" id="ext-s-retry">${esc(t("重试"))}</button></div>`;
       $("ext-s-retry").onclick = () => loadExtSkills();
       return;
     }
     $("ext-s-count").textContent = (r.items || []).length;
-    $("ext-skills").innerHTML = (r.items || []).map((s) => extItem(esc(s.name), "",
-      `<button data-x="skill-rm" data-id="${esc(s.dir)}">${t("删除")}</button>`,
-      `<div class="tiny ext-desc">${esc(!isZh() && s.descEn ? s.descEn : s.description)}</div>`, [s.component ? "comp" : s.official ? "official" : "user"])).join("")
+    // 发行版：skill 经检查后以插件「user」交给 Claude Code，斜杠调用时名字带 user: 前缀（见 gw/seal.mjs）
+    // 模式（F5）：开 / 只露名字（省上下文）/ 只能你用斜杠调用 / 关。发行版的技能由网关打包交给 claude，只认开 / 关
+    const modes = r.sealed ? [["on", t("开")], ["off", t("关")]] : [["on", t("开")], ["name-only", t("只露名字")], ["user-invocable-only", t("只能你调用")], ["off", t("关")]];
+    const modeSel = (s) => s.orphan ? "" : `<select class="sk-mode" data-id="${esc(s.dir)}" data-prev="${esc(s.mode || "on")}" aria-label="${esc(t("技能模式"))}">${modes.map(([v, l]) => `<option value="${v}"${(s.mode || "on") === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+    $("ext-skills").innerHTML = (r.sealed && (r.items || []).length ? `<div class="tiny">${esc(t("cccodroid 检查过这些技能再交给 Claude Code，用斜杠调用时名字前面带 user:，比如 /user:{name}。", { name: r.items[0].name }))}</div>` : "") + (r.items || []).map((s) => extItem(esc(s.name) + (s.mode && s.mode !== "on" ? ` <span class="badge">${esc((modes.find(([v]) => v === s.mode) || [, t("已停用")])[1])}</span>` : ""), "",
+      modeSel(s) + `<button data-x="skill-rm" data-id="${esc(s.dir)}">${t("删除")}</button>`,
+      `<div class="tiny ext-desc">${esc(s.orphan ? t("这个文件夹里没有 SKILL.md（可能是以前导入到一半失败留下的），可以删掉。") : !isZh() && s.descEn ? s.descEn : s.description)}</div>`, [s.component ? "comp" : s.official ? "official" : "user"])).join("")
       || `<div class="tiny">${t("~/.claude/skills 里还没有技能。插件也可能自带技能。")}</div>`;
     renderIdx("skill", [["official", t("官方")], ["comp", t("组件自带")], ["user", t("自己装的")]]);
     if ($("ext-s-catbox").open) loadSkillCat();
   }
 
+  $("ext-skills").addEventListener("change", async (e) => {
+    const sel = e.target.closest("select.sk-mode");
+    if (!sel) return;
+    const prev = sel.dataset.prev || "on";
+    sel.disabled = true;
+    try {
+      const r = await post("/api/ext/skills/mode", { dir: sel.dataset.id, mode: sel.value }).catch((err) => ({ ok: false, message: err.message }));
+      toast(r.ok ? t("下一轮对话起生效") : t("失败：{msg}", { msg: r.message || "" }), !r.ok);
+      if (r.ok) sel.dataset.prev = sel.value;
+      else if (sel.isConnected) sel.value = prev;
+      await loadExtSkills();
+    } finally {
+      if (sel.isConnected) sel.disabled = false;
+    }
+  });
+
   // ── Hooks（自动规则）：到某个时刻自动跑一条命令。常用规则点一下就加，也能自己写；每条都能先试运行看效果 ──
-  const HK = { data: null, scope: localStorage.getItem("cc.hookScope") || "user", edit: null, recipe: null };
+  const HK = { data: null, scope: localStorage.getItem("cc.hookScope") || "user", edit: null, recipe: null, saving: false };
   const HK_EV = {
     PreToolUse: [tk("用工具之前"), tk("Claude 每次调用工具（改文件、跑命令、联网……）之前。退出码 2 会拦下这次调用，stderr 里写的原因会转告 Claude。")],
     PostToolUse: [tk("用完工具之后"), tk("工具执行成功之后。适合格式化、记录、检查；动作已经做了，退出码 2 只会把 stderr 反馈给 Claude。")],
@@ -670,21 +893,31 @@
   const hkScopeData = () => HK.data && HK.data.scopes.find((s) => s.scope === HK.scope);
   const hkFlat = (sc) => {
     const out = [];
-    for (const [ev, groups] of Object.entries((sc && sc.hooks) || {}))
-      (groups || []).forEach((g, gi) => (g.hooks || []).forEach((h, hi) => out.push({ ev, gi, hi, matcher: g.matcher || "", h })));
+    const hooks = sc && sc.hooks;
+    if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return out;
+    for (const [ev, groups] of Object.entries(hooks)) {
+      if (!Array.isArray(groups)) continue;                       // 合法 JSON 但形状不对：整个 Hooks 区不能因此崩掉
+      groups.forEach((g, gi) => {
+        if (!g || typeof g !== "object" || !Array.isArray(g.hooks)) return;
+        for (let hi = 0; hi < g.hooks.length; hi++) out.push({ ev, gi, hi, matcher: typeof g.matcher === "string" ? g.matcher : "", h: g.hooks[hi] });
+      });
+    }
     return out;
   };
 
   async function loadExtHooks() {
+    const ok = extLatest("ext-hooks");
     let d;
-    try { d = await api("/api/ext/hooks"); } catch (e) { $("ext-hooks").innerHTML = `<div class="tiny">${esc(e.message)}</div>`; return; }
+    try { d = await api("/api/ext/hooks"); } catch (e) { if (!ok()) return; if (HK.data) return toast(e.message, true); $("ext-hooks").innerHTML = `<div class="tiny">${esc(e.message)}</div>`; return; }
+    if (!ok()) return;
+    if (d && d.ok === false) { if (HK.data) return toast(d.message || "?", true); $("ext-hooks").innerHTML = `<div class="tiny err">${esc(d.message || "?")}</div>`; return; }
     HK.data = d;
     if (!d.scopes.some((s) => s.scope === HK.scope)) HK.scope = "user";
     renderHooks();
   }
 
   function renderHooks() {
-    const d = HK.data; if (!d) return;
+    const d = HK.data; if (!d || !Array.isArray(d.scopes)) return;
     const total = d.scopes.reduce((a, s) => a + hkFlat(s).length, 0);
     $("ext-h-count").textContent = total;
     const proj = String(d.dir || "").split("/").pop() || d.dir;
@@ -692,15 +925,15 @@
     $("hook-scope").innerHTML = d.scopes.map((s) =>
       `<button class="idx-chip${s.scope === HK.scope ? " on" : ""}" data-hscope="${esc(s.scope)}">${esc(SC[s.scope])}<span>${hkFlat(s).length}</span></button>`).join("");
     const sc = hkScopeData();
-    const user = d.scopes.find((s) => s.scope === "user");
     const SCD = {
       user: t("写在 ~/.claude/settings.json，所有项目都生效。"),
       project: t("写在项目的 .claude/settings.json，只在这个项目生效；项目进了 git 的话会跟着仓库走。"),
       local: t("写在项目的 .claude/settings.local.json，只在这个项目、这台设备上生效。"),
     };
-    $("hook-bar").innerHTML = `<div class="tiny">${esc(SCD[HK.scope])}
-        ${sc && sc.file ? `<a href="#" data-hk="open-file">${t("打开配置文件")}</a>` : ""}</div>
-      <label class="tiny hk-pause"><input type="checkbox" data-hk="pause"${user && user.disableAll ? " checked" : ""}> ${t("暂停全部 hooks（规则留着，先不跑）")}</label>`;
+    // 发行版不跑这里配的钩子（见 gw/edition.mjs、seal.mjs）：配置照样能看能改，只是不加载
+    $("hook-bar").innerHTML = (d.sealed ? `<div class="tiny warn">${esc(t("发行版不运行这里配置的 hooks：hooks 能执行任意命令、把任意内容放进对话，cccodroid 没法检查。规则留在文件里，不会被删。"))}</div>` : "") + `<div class="tiny">${esc(SCD[HK.scope])}
+        ${sc && sc.file && sc.exists ? `<a href="#" data-hk="open-file">${t("打开配置文件")}</a>` : ""}</div>
+      <label class="tiny hk-pause"><input type="checkbox" data-hk="pause"${sc && sc.disableAll ? " checked" : ""}> ${t("暂停这一层的 hooks（规则留着，先不跑）")}</label>`;
     if (!sc || sc.error && !sc.badJson) { $("ext-hooks").innerHTML = `<div class="tiny warn">${esc((sc && sc.error) || "")}</div>`; return; }
     if (sc.badJson) {
       $("ext-hooks").innerHTML = `<div class="tiny warn">${esc(t("这个配置文件不是合法的 JSON（{msg}），先打开修好，这里才能改。", { msg: sc.error }))}</div>`;
@@ -712,7 +945,7 @@
       const title = r ? t(r.title) : hkEvName(it.ev);
       const meta = [r ? hkEvName(it.ev) : it.ev, it.matcher ? t("匹配：{m}", { m: it.matcher }) : "", it.h.timeout ? t("超时 {n} 秒", { n: it.h.timeout }) : ""].filter(Boolean);
       const body = it.h.type === "command" ? it.h.command : JSON.stringify(it.h);
-      return `<div class="item hk-item${user && user.disableAll ? " off" : ""}" data-i="${i}">
+      return `<div class="item hk-item${sc.disableAll ? " off" : ""}" data-i="${i}">
         <div class="it-title">${esc(title)}</div>
         <div class="it-meta">${meta.map((m) => `<span>${esc(m)}</span>`).join("")}</div>
         <div class="hk-cmd mono">${esc(body)}</div>
@@ -786,9 +1019,15 @@
 
   async function hkSave(hooks, extra) {
     const sc = hkScopeData();
-    const r = await api("/api/ext/hooks/save", { method: "POST", body: JSON.stringify({ scope: HK.scope, dir: HK.data.dir, hooks, ...extra }) });
-    if (r.ok === false) {
-      toast(r.code === "badjson" ? t("这个配置文件不是合法的 JSON（{msg}），先打开修好，这里才能改。", { msg: r.message }) : t("保存失败：{msg}", { msg: r.message }), true);
+    let r;
+    try {
+      r = await api("/api/ext/hooks/save", { method: "POST", body: JSON.stringify({ scope: HK.scope, dir: HK.data.dir, hooks, ...extra }) });
+    } catch (e) {
+      toast(t("保存失败：{msg}", { msg: e.message }), true);
+      return false;
+    }
+    if (!r || r.ok === false) {
+      toast(r && r.code === "badjson" ? t("这个配置文件不是合法的 JSON（{msg}），先打开修好，这里才能改。", { msg: r.message }) : t("保存失败：{msg}", { msg: (r && r.message) || "?" }), true);
       return false;
     }
     toast(t("已保存，下一条消息生效"));
@@ -817,7 +1056,13 @@
   async function hkRunTest(box, ev, cmd, matcher, timeout, input) {
     if (!cmd) return toast(t("命令是空的"), true);
     box.innerHTML = `<div class="tiny">${t("运行中…")}</div>`;
-    if (/\$HOME\/\.claude\/hooks\/cc-/.test(cmd)) await api("/api/ext/hooks/scripts", { method: "POST", body: "{}" }).catch(() => {});
+    // 内置脚本没装上时试运行必然失败：以前把这个错误吞了，用户只看到“命令跑不起来”（197-2.9）
+    if (/\$HOME\/\.claude\/hooks\/cc-/.test(cmd)) {
+      let inst;
+      try { inst = await api("/api/ext/hooks/scripts", { method: "POST", body: "{}" }); }
+      catch (e) { box.innerHTML = `<div class="tiny warn">${esc(t("内置脚本没装上：{msg}", { msg: e.message }))}</div>`; return; }
+      if (inst.ok === false) { box.innerHTML = `<div class="tiny warn">${esc(t("内置脚本没装上：{msg}", { msg: inst.message || "?" }))}</div>`; return; }
+    }
     try {
       const res = await api("/api/ext/hooks/test", { method: "POST", body: JSON.stringify({ command: cmd, event: ev, matcher, timeout, input, dir: HK.data.dir }) });
       if (res.ok === false) throw new Error(res.message);
@@ -827,7 +1072,7 @@
 
   $("ext-hook-sec").addEventListener("click", async (e) => {
     const chip = e.target.closest("[data-hscope]");
-    if (chip) { HK.scope = chip.dataset.hscope; localStorage.setItem("cc.hookScope", HK.scope); hkCloseForm(); return renderHooks(); }
+    if (chip) { if (HK.saving) return; HK.scope = chip.dataset.hscope; localStorage.setItem("cc.hookScope", HK.scope); hkCloseForm(); return renderHooks(); }
     const mc = e.target.closest("[data-chip]");
     if (mc) {
       const inp = $("hook-form").querySelector('[data-f="matcher"]');
@@ -842,16 +1087,35 @@
     const a = b.dataset.hk;
     const items = hkFlat(hkScopeData());
     const it = b.closest(".hk-item") ? items[+b.closest(".hk-item").dataset.i] : null;
-    if (a === "open-file") { const sc = hkScopeData(); return openViewer(sc.file, "text", 0); }
+    if (a === "open-file") {
+      // 用户级 settings.json 在 home 里，按路径政策不能经 /api/file 读：走扩展自己的只读接口展示（195-J.1）
+      const sc = hkScopeData();
+      let r;
+      try { r = await api(`/api/ext/hooks/file?scope=${encodeURIComponent(HK.scope)}&dir=${encodeURIComponent(HK.data.dir)}`); }
+      catch (e) { return toast(e.message, true); }
+      let box = $("hk-file-view");
+      if (!box) { box = document.createElement("div"); box.id = "hk-file-view"; $("hook-bar").after(box); }
+      if (r.ok === false) { box.innerHTML = `<div class="tiny err">${esc(r.message || "?")}</div>`; return; }
+      box.innerHTML = `<div class="tiny">${esc(r.file || (sc && sc.file) || "")}${r.exists ? "" : "（" + esc(t("文件还不存在")) + "）"}</div>` +
+        `<pre class="hk-pre">${esc(r.text || "")}</pre>` +
+        `<div class="it-acts"><button class="btn ghost sm" data-hk="close-file">${t("关闭")}</button></div>`;
+      return;
+    }
+    if (a === "close-file") { $("hk-file-view")?.remove(); return; }
     if (a === "test" && it) return hkRunTest(b.closest(".hk-item").querySelector(".hk-out"), it.ev, it.h.command, it.matcher, it.h.timeout);
     if (a === "del" && it) {
+      if (HK.saving || b.disabled) return;
       if (!confirm(t("删除这条规则？"))) return;
-      const h = hkClone();
-      h[it.ev][it.gi].hooks.splice(it.hi, 1);
-      return hkSave(h);
+      HK.saving = true; b.disabled = true;
+      try {
+        const h = hkClone();
+        if (!h[it.ev]?.[it.gi]?.hooks) return;
+        h[it.ev][it.gi].hooks.splice(it.hi, 1);
+        return await hkSave(h);
+      } finally { HK.saving = false; b.disabled = false; }
     }
     if (a === "edit" && it) {
-      HK.edit = { ev: it.ev, gi: it.gi, hi: it.hi };
+      HK.edit = { ev: it.ev, gi: it.gi, hi: it.hi, scope: HK.scope, orig: JSON.stringify({ m: it.matcher || "", h: it.h }) };
       HK.recipe = hkRecipeOf(it.ev, it.h) || null;
       const param = HK.recipe && HK.recipe.back ? HK.recipe.back(shArgs(it.h.command)) : undefined;
       return hkForm({ event: it.ev, matcher: it.matcher, command: it.h.command, timeout: it.h.timeout, param });
@@ -864,29 +1128,54 @@
     if (a === "f-cancel") return hkCloseForm();
     if (a === "f-test") { const v = hkFormVal(); return hkRunTest($("hook-form").querySelector(".hk-out"), v.event, v.command, v.matcher, v.timeout); }
     if (a === "f-save") {
+      if (HK.saving || b.disabled) return;
       const v = hkFormVal();
       if (!v.command) return toast(t("命令是空的"), true);
-      if (/\$HOME\/\.claude\/hooks\/cc-/.test(v.command)) await api("/api/ext/hooks/scripts", { method: "POST", body: "{}" }).catch(() => {});
-      const h = hkClone();
-      const entry = { type: "command", command: v.command };
-      if (v.timeout) entry.timeout = v.timeout;
-      if (HK.edit) {
-        const old = h[HK.edit.ev][HK.edit.gi];
-        const keep = old.hooks[HK.edit.hi];
-        // 事件、匹配都没变就原地换；变了就从原组里摘掉，按新的事件 / 匹配放
-        if (HK.edit.ev === v.event && (old.matcher || "") === v.matcher) { const nh = { ...keep, ...entry }; if (!v.timeout) delete nh.timeout; old.hooks[HK.edit.hi] = nh; }
-        else { old.hooks.splice(HK.edit.hi, 1); hkPut(h, v, entry); }
-      } else hkPut(h, v, entry);
-      if (await hkSave(h)) hkCloseForm();
+      HK.saving = true; b.disabled = true;
+      try {
+        // 内置脚本装不上就别保存规则：以前吞掉错误，界面提示“已保存”，实际这条规则永远跑不起来（197-2.9）
+        if (/\$HOME\/\.claude\/hooks\/cc-/.test(v.command)) {
+          let inst;
+          try { inst = await api("/api/ext/hooks/scripts", { method: "POST", body: "{}" }); }
+          catch (e) { return toast(t("内置脚本没装上：{msg}，规则没有保存", { msg: e.message }), true); }
+          if (inst.ok === false) return toast(t("内置脚本没装上：{msg}，规则没有保存", { msg: inst.message || "?" }), true);
+        }
+        const h = hkClone();
+        const entry = { type: "command", command: v.command };
+        if (v.timeout) entry.timeout = v.timeout;
+        if (HK.edit) {
+          // 编辑期间列表可能变了（删了前面一条、别处改了文件）：按下标找到的得还是原来那条，不是就在同一事件里按内容重新找；
+          // 都找不到就不存，不能把修改稿写到另一条规则上（#152-1）
+          const same = (g, x) => g && x && JSON.stringify({ m: g.matcher || "", h: x }) === HK.edit.orig;
+          let gi = HK.edit.gi, hi = HK.edit.hi;
+          if (HK.edit.scope !== HK.scope || !same(h[HK.edit.ev]?.[gi], h[HK.edit.ev]?.[gi]?.hooks?.[hi])) {
+            gi = hi = -1;
+            (h[HK.edit.ev] || []).some((g, a) => (g.hooks || []).some((x, b) => same(g, x) && ((gi = a), (hi = b), true)));
+          }
+          if (gi < 0 || HK.edit.scope !== HK.scope) { toast(t("这条规则在你编辑期间被改动或删掉了，重新打开它再改"), true); return hkCloseForm(); }
+          HK.edit.gi = gi; HK.edit.hi = hi;
+          const old = h[HK.edit.ev][HK.edit.gi];
+          const keep = old.hooks[HK.edit.hi];
+          // 事件、匹配都没变就原地换；变了就从原组里摘掉，按新的事件 / 匹配放
+          if (HK.edit.ev === v.event && (old.matcher || "") === v.matcher) { const nh = { ...keep, ...entry }; if (!v.timeout) delete nh.timeout; old.hooks[HK.edit.hi] = nh; }
+          else { old.hooks.splice(HK.edit.hi, 1); hkPut(h, v, entry); }
+        } else hkPut(h, v, entry);
+        if (await hkSave(h)) hkCloseForm();
+      } finally { HK.saving = false; b.disabled = false; }
     }
   });
   $("ext-hook-sec").addEventListener("change", async (e) => {
     if (e.target.dataset.hk !== "pause") return;
-    const on = e.target.checked;
-    const r = await api("/api/ext/hooks/save", { method: "POST", body: JSON.stringify({ scope: "user", disableAll: on }) });
-    if (r.ok === false) { e.target.checked = !on; return toast(t("保存失败：{msg}", { msg: r.message }), true); }
-    toast(on ? t("已暂停全部 hooks") : t("hooks 已恢复"));
-    loadExtHooks();
+    const cb = e.target, on = cb.checked;
+    if (HK.saving || cb.disabled || !HK.data) { cb.checked = !on; return; }
+    HK.saving = true; cb.disabled = true;
+    try {
+      // 暂停的是当前这一层（所有项目 / 本项目 / 本项目·只在本机）：以前固定只停用户级，项目里的照跑却显示成停了（#152-2）
+      const r = await api("/api/ext/hooks/save", { method: "POST", body: JSON.stringify({ scope: HK.scope, dir: HK.data.dir, disableAll: on }) }).catch((err) => ({ ok: false, message: err.message }));
+      if (!r || r.ok === false) { cb.checked = !on; return toast(t("保存失败：{msg}", { msg: (r && r.message) || "?" }), true); }
+      toast(on ? t("这一层的 hooks 已暂停") : t("hooks 已恢复"));
+      await loadExtHooks();
+    } finally { HK.saving = false; if (cb.isConnected) cb.disabled = false; }
   });
   /** 放进事件下匹配规则相同的那组（没有就新开一组） */
   function hkPut(h, v, entry) {
@@ -897,26 +1186,39 @@
   }
 
   async function loadExtMcp() {
+    const ok = extLatest("ext-mcp");
     const box = $("ext-mcp");
     const r = await api("/api/ext/mcp").catch((e) => ({ items: [], err: e.message }));
-    $("ext-m-count").textContent = (r.items || []).length;
+    if (!ok()) return;
+    if (r.ok === false) r.err = r.message || "?";   // 200 + {ok:false} 也是失败，不能画成空列表（195-X.2）
+    if (r.err && box.querySelector(".item")) return toast(r.err, true);
+    $("ext-m-count").textContent = r.err ? "—" : (r.items || []).length;
     box.innerHTML = (r.items || []).map((m) => extItem(
       esc(m.name) + (m.cloud ? ` <span class="badge">${t("账户连接器")}</span>` : ""),
-      `<span class="mono">${esc(m.target)}</span>`,
-      m.cloud ? "" : `<button data-x="mcp-rm" data-id="${esc(m.name)}">${t("移除")}</button>`,
-      `<div class="tiny ext-st ${m.ok ? "ok" : "warn"}">${esc(m.status)}</div>`,
-      m.cloud ? ["cloud"] : [m.ok ? "ok" : "bad", /^https?:/i.test(m.target || "") ? "remote" : "local"])).join("")
+      `<span class="mono">${esc(m.target)}</span>` + (m.hdr ? ` <span class="badge">${esc(t("请求头"))}: ${esc(m.hdr)}</span>` : ""),
+      m.cloud ? "" : m.disabled ? `<button data-x="mcp-on" data-id="${esc(m.name)}" data-target="${esc(m.target)}">${t("启用")}</button><button data-x="mcp-edit" data-id="${esc(m.name)}">${t("编辑")}</button><button data-x="mcp-forget" data-id="${esc(m.name)}">${t("移除")}</button>`
+        : (m.user ? `<button data-x="mcp-off" data-id="${esc(m.name)}">${t("停用")}</button><button data-x="mcp-edit" data-id="${esc(m.name)}">${t("编辑")}</button>` : "") + `<button data-x="mcp-rm" data-id="${esc(m.name)}">${t("移除")}</button>`,
+      m.disabled ? `<div class="tiny ext-st">${esc(t("已停用：Claude 不会连它，定义存着，点启用就加回来。"))}</div>` : `<div class="tiny ext-st ${m.ok ? "ok" : "warn"}">${esc(m.status)}</div>`,
+      m.cloud ? ["cloud"] : m.disabled ? ["off"] : [m.ok ? "ok" : "bad", /^https?:/i.test(m.target || "") ? "remote" : "local"])).join("")
       || `<div class="tiny">${esc(r.err || t("还没有 MCP 服务器。"))}</div>`;
-    renderIdx("mcp", [["ok", t("已连接")], ["bad", t("连不上")], ["cloud", t("账户连接器")], ["local", t("本地")], ["remote", t("远程")]]);
+    // 长按编辑要知道按的是哪条：条目顺序和 items 一一对应，渲染完把名字挂上去，不塞进 innerHTML 省得再转义一遍
+    [...box.querySelectorAll(".item")].forEach((el, i) => { const m = (r.items || [])[i]; if (m) el.dataset.mcp = m.name; });
+    renderIdx("mcp", [["ok", t("已连接")], ["bad", t("连不上")], ["off", t("已停用")], ["cloud", t("账户连接器")], ["local", t("本地")], ["remote", t("远程")]]);
   }
 
   // ── 官方技能目录（anthropics/skills）：展开时才拉；装好后上面「技能」列表跟着刷新 ──
   const KB = (n) => (n < 1048576 ? Math.max(1, Math.ceil((n || 0) / 1024)) + " KB" : MB(n));
   async function loadSkillCat(force) {
+    const ok = extLatest("skillcat");
     const box = $("ext-s-cat");
     if (!box.children.length || force) box.innerHTML = `<div class="tiny">${t("正在拉取官方技能目录…")}</div>`;
     const r = await api("/api/ext/catalog/skills" + (force ? "?refresh=1" : "")).catch((e) => ({ ok: false, message: e.message }));
-    if (!r.ok) { box.innerHTML = `<div class="tiny err">${esc(r.message || "")}</div><div class="it-acts"><button data-x="skillcat-retry">${t("重试")}</button></div>`; return; }
+    if (!ok()) return;
+    if (!r.ok) {
+      if (box.querySelector(".item")) return toast(r.message || "?", true);
+      box.innerHTML = `<div class="tiny err">${esc(r.message || "")}</div><div class="it-acts"><button data-x="skillcat-retry">${t("重试")}</button></div>`;
+      return;
+    }
     box.innerHTML = r.items.map((x) => extItem(esc(x.name),
       `<span>${KB(x.bytes)}</span>${x.installed ? `<span>${t("已安装")}</span>` : ""}`,
       x.installed ? "" : `<button data-x="skillcat-install" data-id="${esc(x.dir)}">${t("安装")}</button>`,
@@ -974,7 +1276,8 @@
     const b = e.target.closest("button"); if (!b) return;
     if (b.classList.contains("mcpcat-more")) return searchMcpCat(true);
     const x = b.dataset.x;
-    if (x === "skillcat-retry") return loadSkillCat(true);
+    if (x === "skillcat-retry") return loadSkillCat(false);
+    if (x === "market-retry") return loadExtMarkets();
     if (x === "skillcat-install") {
       b.disabled = true; b.textContent = t("安装中…");
       const r = await post("/api/ext/catalog/skills/install", { dir: b.dataset.id }).catch((er) => ({ ok: false, message: er.message }));
@@ -1017,6 +1320,8 @@
     if (!list.length) return;
     const ok = [], bad = [];
     for (const f of list) {
+      // 后端整包接收上限 64 MB：先看大小，别把几百 MB 读进内存再撞 413（196 HTTP/静态/路由）
+      if (f.size > 64 * 1024 * 1024) { bad.push(`${f.name}：${t("技能包超过 64 MB，请解压后逐个导入")}`); continue; }
       const r = await api("/api/ext/skills/import", { method: "POST", headers: { "content-type": "application/octet-stream" }, body: await f.arrayBuffer() })
         .catch((err) => ({ ok: false, message: err.message }));
       if (r.ok) ok.push(...(r.dirs || [r.dir]));
@@ -1028,25 +1333,172 @@
     loadExtSkills();
   });
   $("ext-m-add").addEventListener("click", async () => {
+    const btn = $("ext-m-add");
+    if (btn.disabled) return;
     const source = $("ext-m-src").value.trim();
     if (!source) return;
-    toast(t("正在添加市场…"));
-    const r = await post("/api/ext/marketplaces/add", { source }).catch((e) => ({ ok: false, message: e.message }));
-    toast(r.ok ? t("已添加") : t("添加失败：{msg}", { msg: r.message || "" }), !r.ok);
-    if (r.ok) $("ext-m-src").value = "";
-    loadExtMarkets();
+    btn.disabled = true;
+    try {
+      toast(t("正在添加市场…"));
+      const r = await post("/api/ext/marketplaces/add", { source }).catch((e) => ({ ok: false, message: e.message }));
+      toast(r.ok ? t("已添加") : t("添加失败：{msg}", { msg: r.message || "" }), !r.ok);
+      if (r.ok) $("ext-m-src").value = "";
+      loadExtMarkets();
+    } finally { btn.disabled = false; }
+  });
+  // 选 http / sse 时把输入框提示换成请求头的写法：远程服务器常要 Bearer 令牌，
+  // 写成 KEY=值 会被当成环境变量（远程没有子进程，-e 无处注入），令牌根本没发出去。
+  const syncMcpHint = () => {
+    $("ext-mcp-env").placeholder = $("ext-mcp-tr").value === "stdio"
+      ? t("环境变量，可选，用逗号分隔（KEY=值）")
+      : t("请求头，可选，用逗号分隔（Header: 值），例如 Authorization: Bearer 你的令牌");
+  };
+  // 本机服务器走回环最稳：填局域网 IP，手机一切换网络 IP 就变，MCP 跟着断连（群里实际踩过）。
+  // 从目标里抠出主机：去掉协议和路径，再剥掉端口，剩下要是个 IPv4 再判断私网段。
+  const mcpLanHost = (target) => {
+    const host = String(target || "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0].split(":")[0];
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (!m) return false;
+    const [a, b] = [+m[1], +m[2]];
+    if (a === 127) return false;   // 回环不是局域网，不提醒
+    return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+  };
+  const syncMcpIpTip = () => {
+    const tip = $("ext-mcp-ip-tip");
+    if ($("ext-mcp-tr").value === "stdio") { tip.classList.add("hidden"); return; }
+    const lan = mcpLanHost($("ext-mcp-target").value);
+    tip.textContent = lan
+      ? t("这像是一个局域网地址：服务器在本机的话，请改成 http://127.0.0.1:端口，局域网 IP 一变就断连")
+      : t("服务器在本机就填 http://127.0.0.1:端口 最稳；局域网 IP 会随网络切换而变化，导致断连");
+    tip.classList.toggle("warn", lan);
+    tip.classList.remove("hidden");
+  };
+  $("ext-mcp-tr").addEventListener("change", () => { syncMcpHint(); syncMcpIpTip(); });
+  $("ext-mcp-target").addEventListener("input", syncMcpIpTip);
+  syncMcpHint();
+  syncMcpIpTip();
+  // ── MCP 编辑模式：mcpEdit = null 是添加；有值 = 正在编辑这条（名字和点掉的键存这里，表单字段直接读）──
+  // 值（令牌等）不回到表单：留空 = 保留原值，要换就填新的；点掉 chip 的键会从配置里删掉。
+  let mcpEdit = null, mcpSaving = false, mcpEditSeq = 0;
+  const endMcpEdit = () => {
+    mcpEdit = null;
+    ["ext-mcp-name", "ext-mcp-target", "ext-mcp-env"].forEach((id) => ($(id).value = ""));
+    $("ext-mcp-tr").value = "stdio";
+    syncMcpHint();
+    $("ext-mcp-ip-tip").classList.add("hidden");
+    $("ext-mcp-cur").classList.add("hidden");
+    $("ext-mcp-cur").innerHTML = "";
+    $("ext-mcp-edit-tip").classList.add("hidden");
+    $("ext-mcp-add").classList.remove("hidden");
+    $("ext-mcp-save").classList.add("hidden");
+    $("ext-mcp-cancel").classList.add("hidden");
+  };
+  const renderMcpCur = () => {
+    const box = $("ext-mcp-cur");
+    const chip = (k, which) => `<span class="chip">${esc(k)}<button data-x="mcp-drop" data-which="${which}" data-k="${esc(k)}" title="${esc(t("从配置里删掉"))}">×</button></span>`;
+    const env = mcpEdit.fullEnv.filter((k) => !mcpEdit.dropEnv.has(k));
+    const hdr = mcpEdit.fullHdr.filter((k) => !mcpEdit.dropHdr.has(k));
+    box.innerHTML = (hdr.length ? `<div>${esc(t("现有请求头"))}：${hdr.map((k) => chip(k, "hdr")).join("")}</div>` : "")
+      + (env.length ? `<div>${esc(t("现有环境变量"))}：${env.map((k) => chip(k, "env")).join("")}</div>` : "");
+    box.classList.toggle("hidden", !env.length && !hdr.length);
+  };
+  const openMcpEdit = async (name) => {
+    if (mcpSaving) return;
+    if (mcpEdit) endMcpEdit();
+    const seq = ++mcpEditSeq;
+    const r = await api(`/api/ext/mcp/get?name=${encodeURIComponent(name)}`).catch((e) => ({ ok: false, message: e.message }));
+    if (seq !== mcpEditSeq || mcpSaving) return;
+    if (!r.ok) return toast(t("打不开编辑：{msg}", { msg: r.message || "" }), true);
+    mcpEdit = { name: r.name, fullEnv: r.envNames || [], fullHdr: r.headerNames || [], dropEnv: new Set(), dropHdr: new Set() };
+    $("ext-mcp-addbox").open = true;
+    $("ext-mcp-name").value = r.name;
+    $("ext-mcp-tr").value = r.transport;
+    $("ext-mcp-target").value = r.target;
+    $("ext-mcp-env").value = "";
+    syncMcpHint();
+    syncMcpIpTip();
+    renderMcpCur();
+    $("ext-mcp-edit-tip").textContent = t("正在编辑 {name}：留空 = 保留原值，点 × 删掉，填新的替换", { name: r.name });
+    $("ext-mcp-edit-tip").classList.remove("hidden");
+    $("ext-mcp-add").classList.add("hidden");
+    $("ext-mcp-save").classList.remove("hidden");
+    $("ext-mcp-cancel").classList.remove("hidden");
+    $("ext-mcp-addbox").scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+  // 长按 = contextmenu（和文件列表长按一致）；桌面没有长按，双击也能进
+  const mcpEditTarget = (e) => (e.target.closest("button, a, input, select, textarea") ? null : e.target.closest(".item[data-mcp]"));
+  $("ext-mcp").addEventListener("contextmenu", (e) => {
+    const it = mcpEditTarget(e);
+    if (!it) return;
+    e.preventDefault();
+    openMcpEdit(it.dataset.mcp);
+  });
+  $("ext-mcp").addEventListener("dblclick", (e) => {
+    const it = mcpEditTarget(e);
+    if (it) openMcpEdit(it.dataset.mcp);
+  });
+  $("ext-mcp-cancel").addEventListener("click", () => { if (mcpSaving) return; mcpEditSeq++; endMcpEdit(); });
+  $("ext-mcp-save").addEventListener("click", async () => {
+    if (!mcpEdit || mcpSaving) return;
+    const btn = $("ext-mcp-save");
+    if (btn.disabled) return;
+    const transport = $("ext-mcp-tr").value;
+    // 请求头的值本身可能带英文逗号：有换行就按行分（一行一条），没换行才退回逗号（195-J.11）
+    const raw = $("ext-mcp-env").value;
+    const extra = (raw.includes("\n") ? raw.split("\n") : raw.split(",")).map((x) => x.trim()).filter(Boolean);
+    const envLike = extra.filter((x) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(x));
+    const hdrLike = extra.filter((x) => x.includes(":") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(x));
+    // 远程 MCP 只认请求头。旧代码把 Authorization=Bearer … 静默塞进 -e，claude
+    // 收不到 --header → 服务器 401 → 按 MCP 规范转去 OAuth 动态客户端注册 →
+    // 界面只报 "Dynamic Client Registration rejected (HTTP 404)"，用户看不出是令牌没带上。
+    // 这里直接拦下并给出正确写法，不再生成一条注定连不上的配置。
+    if (transport !== "stdio" && envLike.length) {
+      return toast(t("远程 MCP 要填请求头：把 {bad} 改成冒号写法，例如 Authorization: Bearer 你的令牌", { bad: envLike[0] }), true);
+    }
+    // claude 对 stdio 条目不存请求头：留着头的条目切成 stdio 会静默丢令牌（和 #225 同类），先问一句
+    if (transport === "stdio") {
+      const keep = mcpEdit.fullHdr.filter((k) => !mcpEdit.dropHdr.has(k));
+      if (keep.length && !confirm(t("stdio 不保存请求头：{names} 会被丢掉，继续吗？", { names: keep.join("、") }))) return;
+    }
+    const editing = mcpEdit;
+    const body = { name: editing.name, newName: $("ext-mcp-name").value.trim(), transport, target: $("ext-mcp-target").value.trim(),
+      env: envLike, headers: hdrLike, dropEnv: [...editing.dropEnv], dropHeaders: [...editing.dropHdr] };
+    mcpSaving = true;
+    btn.disabled = true;
+    try {
+      const r = await post("/api/ext/mcp/edit", body).catch((e) => ({ ok: false, message: e.message }));
+      toast(r.ok ? t("已保存修改 {name}", { name: body.newName }) : t("编辑失败：{msg}", { msg: r.message || "" }), !r.ok);
+      if (r.ok) {
+        if (mcpEdit === editing) endMcpEdit();
+        loadExtMcp();
+      }
+    } finally {
+      mcpSaving = false;
+      btn.disabled = false;
+    }
   });
   $("ext-mcp-add").addEventListener("click", async () => {
+    const btn = $("ext-mcp-add");
+    if (btn.disabled) return;
     const transport = $("ext-mcp-tr").value;
-    const extra = $("ext-mcp-env").value.split(",").map((x) => x.trim()).filter(Boolean);
+    const raw = $("ext-mcp-env").value;
+    const extra = (raw.includes("\n") ? raw.split("\n") : raw.split(",")).map((x) => x.trim()).filter(Boolean);
+    const envLike = extra.filter((x) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(x));
+    const hdrLike = extra.filter((x) => x.includes(":") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(x));
+    if (transport !== "stdio" && envLike.length) {
+      return toast(t("远程 MCP 要填请求头：把 {bad} 改成冒号写法，例如 Authorization: Bearer 你的令牌", { bad: envLike[0] }), true);
+    }
     const body = {
       name: $("ext-mcp-name").value.trim(), transport, target: $("ext-mcp-target").value.trim(),
-      env: extra.filter((x) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(x)),
-      headers: extra.filter((x) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(x) && x.includes(":")),
+      env: envLike,
+      headers: hdrLike,
     };
-    const r = await post("/api/ext/mcp/add", body).catch((e) => ({ ok: false, message: e.message }));
-    toast(r.ok ? t("已添加 {name}", { name: body.name }) : t("添加失败：{msg}", { msg: r.message || "" }), !r.ok);
-    if (r.ok) { ["ext-mcp-name", "ext-mcp-target", "ext-mcp-env"].forEach((id) => ($(id).value = "")); loadExtMcp(); }
+    btn.disabled = true;
+    try {
+      const r = await post("/api/ext/mcp/add", body).catch((e) => ({ ok: false, message: e.message }));
+      toast(r.ok ? t("已添加 {name}", { name: body.name }) : t("添加失败：{msg}", { msg: r.message || "" }), !r.ok);
+      if (r.ok) { ["ext-mcp-name", "ext-mcp-target", "ext-mcp-env"].forEach((id) => ($(id).value = "")); loadExtMcp(); }
+    } finally { btn.disabled = false; }
   });
 
   $("tab-ext").addEventListener("click", async (e) => {
@@ -1064,9 +1516,18 @@
       return loadGhAuth(true);
     }
     const cb = e.target.closest("button[data-c]");
+    if (cb && cb.closest("#mod-list")) return;   // 模块按钮归上面的处理器
     if (cb && !cb.disabled) {
       const c = cb.dataset.c, id = cb.dataset.id;
-      if (c === "reindex") { cb.disabled = true; return loadComponents(true); }
+      if (c === "retry") { cb.disabled = true; $("comp-list")._html = null; return loadComponents(); }
+      if (c === "reindex") { cb.disabled = true; $("comp-list")._html = null; return loadComponents(true); }
+      if (c === "toggle") {
+        cb.disabled = true; $("comp-list")._html = null;
+        const r = await post("/api/ext/off", { kind: "comp", id, on: cb.dataset.on === "1" }).catch((err) => ({ ok: false, message: err.message }));
+        toast(r.ok ? (cb.dataset.on === "1" ? t("已启用") : t("已停用") + " · " + OFF_TIP()) : t("失败：{msg}", { msg: r.message || "" }), !r.ok);
+        loadExtSkills();     // 组件自带的技能跟着关 / 开
+        return loadComponents();
+      }
       if (compRemoving.has(id)) return;
       if (c === "configure") {
         if (id !== "openai-bridge") return;
@@ -1086,8 +1547,8 @@
       const nm = (cb.closest(".item")?.querySelector(".it-title")?.textContent || id).trim();
       if (c === "install" && cb.dataset.unverified && !confirm(t("{name} 还没人在真机上验证过，可能装不上或用不了。仍然安装？", { name: nm }))) return;
       if (c === "remove" && cb.dataset.usedby) return toast(t("{names} 要用它，先卸载那些组件", { names: cb.dataset.usedby }), true);
-      if (c === "remove" && !confirm(t("卸载组件 {name}？会删掉它装进工具包的文件，你自己的文件不受影响。", { name: nm }))) return;
-      cb.disabled = true;
+      if (c === "remove" && !confirm(t("卸载组件 {name}？（你自己的文件不受影响）", { name: nm }))) return;
+      cb.disabled = true; $("comp-list")._html = null;
       if (c === "remove") {
         // 停服务可能要等一会儿；在下一次轮询回来前也不能再装、再卸或取消。
         compRemoving.add(id);
@@ -1102,7 +1563,7 @@
       else if (c === "remove") {
         toast(t("已卸载"));
         // 组件自己攒的运行数据（下载缓存、解开的运行环境）不随卸载删，问一句
-        if (r.data && r.data.bytes > 0 && confirm(t("{name} 还留着 {size} 运行数据（{path}：下载缓存、解开的运行环境等）。一起删掉？以后再装要重新下载。", { name: nm, size: fmtSize(r.data.bytes), path: r.data.path }))) {
+        if (r.data && r.data.bytes > 0 && confirm(t("同时清理 {name} 残留的 {size} 运行缓存（{path}）？", { name: nm, size: fmtSize(r.data.bytes), path: r.data.path }))) {
           const p = await post("/api/components/purge", { id }).catch((err) => ({ ok: false, message: err.message }));
           toast(p.ok ? t("运行数据已删除") : t("失败：{msg}", { msg: p.message || "" }), !p.ok);
         }
@@ -1113,26 +1574,44 @@
     if (!b || b.disabled) return;
     const x = b.dataset.x, id = b.dataset.id;
     if (x === "install") return installPlugin(id, b);
+    if (x === "mcp-edit") {
+      if (mcpSaving) return;
+      await openMcpEdit(id);
+      return;
+    }
+    if (x === "mcp-drop") {
+      if (!mcpEdit || mcpSaving) return;
+      (b.dataset.which === "env" ? mcpEdit.dropEnv : mcpEdit.dropHdr).add(b.dataset.k);
+      return renderMcpCur();
+    }
     const url = { uninstall: "/api/ext/plugins/uninstall", enable: "/api/ext/plugins/enable", disable: "/api/ext/plugins/disable",
-      "skill-rm": "/api/ext/skills/delete", "mcp-rm": "/api/ext/mcp/remove", "market-rm": "/api/ext/marketplaces/remove" }[x];
+      "skill-rm": "/api/ext/skills/delete", "mcp-rm": "/api/ext/mcp/remove", "market-rm": "/api/ext/marketplaces/remove",
+      "mcp-off": "/api/ext/mcp/disable", "mcp-on": "/api/ext/mcp/enable", "mcp-forget": "/api/ext/mcp/forget" }[x];
     // 别的监听管的按钮（MCP 目录添加、技能目录重试…）也带 data-x：不认识的不归这里，以前会 POST /undefined 再报失败（审查 F-002）
     if (!url) return;
     const ask = {
       uninstall: t("卸载插件 {name}？", { name: id }),
       "skill-rm": t("删除技能 {name}？文件夹会被整个删掉。", { name: id }),
       "mcp-rm": t("移除 MCP 服务器 {name}？", { name: id }),
+      "mcp-off": t("停用 MCP 服务器 {name}？它的设置会先存起来，随时能启用。", { name: id }),
+      // 加回去的是停用名单里存着的那条：先亮给用户看，名单文件被改过也看得出来
+      "mcp-on": t("启用 MCP 服务器 {name}？会加回这条：{target}", { name: id, target: b.dataset.target || "?" }),
+      "mcp-forget": t("删掉停用着的 MCP 服务器 {name}？删了就不能一键启用了。", { name: id }),
       "market-rm": t("移除插件市场 {name}？从它装的插件也会一并卸载。", { name: id }),
     }[x];
     if (ask && !confirm(ask)) return;
     b.disabled = true;
-    const key = x === "skill-rm" ? "dir" : x === "mcp-rm" || x === "market-rm" ? "name" : "id";
-    const r = await post(url, { [key]: id }).catch((err) => ({ ok: false, message: err.message }));
-    toast(r.ok ? t("完成") : t("失败：{msg}", { msg: r.message || "" }), !r.ok);
-    b.disabled = false;
-    if (x === "skill-rm") loadExtSkills();
-    else if (x === "mcp-rm") loadExtMcp();
-    else if (x === "market-rm") { loadExtMarkets(); loadExtPlugins(); }
-    else loadExtPlugins();
+    try {
+      const key = x === "skill-rm" ? "dir" : x.startsWith("mcp-") || x === "market-rm" ? "name" : "id";
+      const r = await post(url, { [key]: id }).catch((err) => ({ ok: false, message: err.message }));
+      toast(r.ok ? t("完成") : t("失败：{msg}", { msg: r.message || "" }), !r.ok);
+      if (x === "skill-rm") await loadExtSkills();
+      else if (x.startsWith("mcp-")) await loadExtMcp();
+      else if (x === "market-rm") await Promise.all([loadExtMarkets(), loadExtPlugins()]);
+      else await loadExtPlugins();
+    } finally {
+      if (b.isConnected) b.disabled = false;
+    }
   });
 
   // ── 排障：安全模式 / 日志分享 / 修复账本 ───────────────────────────
@@ -1147,53 +1626,199 @@
       $("safe-off").onclick = () => setSafe(false);
     } else if (!on && bar) bar.remove();
   }
+  let safeSeq = 0;
   async function setSafe(on) {
-    const r = await post("/api/safe-mode", { on }).catch((e) => ({ ok: false, message: e.message }));
-    if (!r.ok) { paintSafeMode(!on); return toast(r.message || "", true); }   // 没切成：开关拨回去（审查 D-05）
-    paintSafeMode(r.safeMode);
-    toast(r.safeMode ? t("已进入安全模式，下一条消息生效") : t("已退出安全模式，下一条消息生效"));
+    const my = ++safeSeq;
+    $("safe-mode").disabled = true;
+    try {
+      const r = await post("/api/safe-mode", { on }).catch((e) => ({ ok: false, message: e.message }));
+      if (my !== safeSeq) return;
+      if (!r.ok) { paintSafeMode(!!state.safeMode); return toast(r.message || "", true); }   // 没切成：开关拨回去（审查 D-05）
+      state.safeMode = !!r.safeMode;
+      paintSafeMode(state.safeMode);
+      if (typeof setPermChip === "function") {
+        const wantMode = srv.run?.permMode || (state.safeMode ? "default" : state.settings?.permissionMode);
+        if (wantMode) setPermChip(wantMode);
+      }
+      toast(state.safeMode ? t("已进入安全模式，下一条消息生效") : t("已退出安全模式，下一条消息生效"));
+    } finally {
+      if (my === safeSeq) $("safe-mode").disabled = false;
+    }
   }
   $("safe-mode").addEventListener("change", (e) => setSafe(e.target.checked));
   $("upd-log").addEventListener("click", () => { closeSettings(); openPage("changelog"); });
   $("btn-share-logs").addEventListener("click", async () => {
     // 打包前给用户看清单：发出去的是什么、去掉了什么
-    if (!confirm(t("打一个诊断包，经系统分享发出去。\n\n包里有：\n· 版本与设备：cccodroid / Android 版本、机型、芯片、剩余空间\n· 开发工具包：装的是哪一版、更新与自检状态\n· 最近的日志：本应用的系统日志、网关日志的最后一段\n· 修复账本：安装、校验、修复做过哪些、成没成\n· 网络：开没开 VPN，应用连不连得上几个下载源（只记结果）\n\n已经去掉：\n· 密钥、令牌、登录凭据、邮箱\n· 你发给 Claude 的消息内容\n· 会话记录本身不在包里\n\n继续？"))) return;
+    if (!confirm(t("导出诊断包并调用系统分享？\n\n包含：版本与机型、工具包与自检状态、近期脱敏日志、修复账本、网络连通结果。\n不含：密钥、凭据、邮箱、消息正文与会话记录。"))) return;
     toast(t("正在打包日志…"));
     const r = await post("/api/app/share_logs").catch((e) => ({ ok: false, message: e.message }));
     if (!r.ok) toast(t("没分享成：{msg}", { msg: r.message || "" }), true);
   });
+  // 恢复初始设置：网关只请应用弹原生确认框（说明、勾选、执行都在那边，见 FactoryReset.java）
+  $("btn-factory-reset").addEventListener("click", async () => {
+    const r = await post("/api/app/factory_reset").catch((e) => ({ ok: false, message: e.message }));
+    if (!r.ok) toast(r.message || t("没弹出确认框"), true);
+  });
+  // 私有备份：网页只发 export/import 请求。密码、一次性生物认证、SAF 句柄和恢复执行都在原生层。
+  const privateBackupButtons = () => [$("btn-private-export"), $("btn-private-import")];
+  async function requestPrivateBackup(mode) {
+    const r = await post("/api/app/private_backup", { mode }).catch((e) => ({ ok: false, message: e.message }));
+    if (!r.ok) toast(r.message || t("打不开原生备份界面"), true);
+  }
+  $("btn-private-export").addEventListener("click", () => requestPrivateBackup("export"));
+  $("btn-private-import").addEventListener("click", () => requestPrivateBackup("import"));
+  window.addEventListener?.("ccapp-backup", (e) => {
+    let d;
+    try { d = JSON.parse(String(e.detail?.value || "")); } catch { return; }
+    if (!d || !["export", "import"].includes(d.mode)) return;
+    privateBackupButtons().forEach((b) => { b.disabled = !!d.running; });
+    const box = $("private-backup-state"), what = d.mode === "export" ? t("导出") : t("恢复");
+    box.classList.toggle("warn", d.ok === false);
+    if (d.running && d.stage === "copy") {
+      const bytes = `${fmtSize(Number(d.bytes) || 0)} / ${fmtSize(Number(d.totalBytes) || 0)}`;
+      box.textContent = t("正在{what}：{done}/{total} 个文件，{bytes}", { what, done: Number(d.files) || 0, total: Number(d.totalFiles) || 0, bytes });
+    } else if (d.running) box.textContent = t("正在准备{what}，请不要关闭应用", { what });
+    else box.textContent = d.ok ? t("完成：{msg}", { msg: String(d.message || "") }) : t("失败：{msg}", { msg: String(d.message || "") });
+  });
   // 到 GitHub 反馈：网关拼好链接（设备、ROM、自检、组件），先给用户看要填进去的内容，再用外部浏览器打开
   $("btn-issue").addEventListener("click", async () => {
-    let r;
-    try { r = await api("/api/issue-draft"); } catch (e) { return toast(e.message, true); }
-    const dev = r.body.slice(r.body.indexOf("### Device"), r.body.indexOf("<sub>")).trim();
-    if (!confirm(t("将打开 GitHub 的新建 Issue 页面，下面这些会预先填好，提交前还能改：") + "\n\n" + (dev.length > 1500 ? dev.slice(0, 1500) + "…" : dev))) return;
-    openExternal(r.url);
+    const b = $("btn-issue");
+    // 网关要现拼设备 / 自检 / 组件，最坏要等十来秒：这期间别让连点堆出一串请求（0.6.10 审计 196 端侧.5）
+    if (b.dataset.busy) return;
+    b.dataset.busy = "1"; b.disabled = true;
+    try {
+      let r;
+      try { r = await api("/api/issue-draft"); } catch (e) { return toast(e.message, true); }
+      const dev = r.body.slice(r.body.indexOf("### Device"), r.body.indexOf("<sub>")).trim();
+      if (!confirm(t("将打开 GitHub 的新建 Issue 页面，下面这些会预先填好，提交前还能改：") + "\n\n" + (dev.length > 1500 ? dev.slice(0, 1500) + "…" : dev))) return;
+      openExternal(r.url);
+    } finally { delete b.dataset.busy; b.disabled = false; }
   });
   // 状态对账：组件 / 模块 / 包清单 / 自定义组件的记录和磁盘对一遍（网关启动后自动核过一次，这里看结果或再核）
+  // 能自动修的条目带「修补」，顶部「全部修补」：网关按顺序重装组件 / 模块、等做完，工具包和 Claude Code 交给应用，最后自动再核（用户 11-09）
+  const fixWhat = (a) => ({ comp: t("重新安装这个组件（会重新下载）"), mod: t("重新安装这个工具包模块（会重新下载）"),
+    devkit: t("修复开发工具包：重新下载当前这一版并重装，装的时候暂停服务 1–2 分钟"), claude: t("重新安装 Claude Code") }[a] || "");
+  let fixTimer = 0;
   function paintReconcile(r, always) {
     const box = $("reconcile-box"), bad = (r.findings || []).filter((f) => f.level !== "info");
     if (!r.supported || (!always && !bad.length)) return box.classList.add("hidden");
-    const head = r.at ? `<div class="tiny">${esc(bad.length ? t("记录和磁盘有 {n} 处对不上：", { n: bad.length }) : t("记录和磁盘一致"))} · ${esc(new Date(r.at).toLocaleString())}</div>` : "";
+    const fixable = bad.filter((f) => f.act);
+    const head = r.at ? `<div class="rc-head"><div class="tiny">${esc(bad.length ? t("记录和磁盘有 {n} 处对不上：", { n: bad.length }) : t("记录和磁盘一致"))} · ${esc(new Date(r.at).toLocaleString())}</div>
+        ${fixable.length > 1 ? `<button class="btn sm" data-rcfix="all">${esc(t("全部修补"))}</button>` : ""}</div>` : "";
     box.innerHTML = head + (r.findings || []).map((f) => `<div class="item ledger ${f.level === "info" ? "" : "bad"}">
         <div class="it-title wrap">${uiI(f.level === "error" ? "x" : f.level === "warn" ? "warn" : "info", "lv-" + f.level)}${esc(f.msg)}</div>
         ${f.fix ? `<div class="tiny">${esc(t("怎么办："))}${esc(f.fix)}</div>` : ""}
         ${f.samples.length ? `<div class="tiny mono">${f.samples.slice(0, 5).map(esc).join("<br>")}</div>` : ""}
+        ${f.act && f.level !== "info" ? `<div class="rc-act"><button class="btn sm ghost" data-rcfix="${esc(f.key)}" data-act="${esc(f.act)}" data-msg="${esc(f.msg)}">${esc(t("修补"))}</button></div>` : ""}
       </div>`).join("");
+    box._fixable = fixable;
     box.classList.remove("hidden");
   }
+  const STEP = () => ({ wait: t("等待"), run: t("进行中…"), ok: t("完成"), fail: t("失败"), handed: t("已交给应用") });
+  function paintFix(j) {
+    const box = $("reconcile-box"), S = STEP();
+    box.innerHTML = `<div class="tiny">${esc(j.running ? t("正在修补，关掉这一页也不影响，做完会自动再核对：") : j.steps.some((s) => s.state === "handed") ? t("还有步骤在应用里进行：") : t("修补结束："))}</div>` + j.steps.map((s) => `<div class="item ledger ${s.state === "fail" ? "bad" : ""}">
+        <div class="it-title wrap">${uiI(s.state === "ok" ? "check" : s.state === "fail" ? "x" : "info", "lv-" + (s.state === "fail" ? "error" : "info"))}${esc(s.msg)}</div>
+        <div class="tiny">${esc(fixWhat(s.act))} · <b>${esc(S[s.state] || s.state)}</b>${s.note ? " · " + esc(s.note) : ""}</div>
+      </div>`).join("") + (j.steps.some((s) => s.state === "handed") ? `<div class="tiny">${esc(t("交给应用的那几步在「设置 → 更新」里看进度，做完后再点「核对记录」。"))}</div>` : "");
+    box.classList.remove("hidden");
+  }
+  let fixFails = 0;
+  async function followFix(visit = setVisit, j) {
+    const live = () => setVisible("trouble", visit);
+    if (!live()) return;
+    clearTimeout(fixTimer);
+    j ||= await sameGet("/api/reconcile/fix").catch(() => null);
+    if (!live()) return;
+    if (!j?.ok) {
+      if (++fixFails <= 6) fixTimer = setTimeout(() => followFix(visit), 2000);
+      return;
+    }
+    fixFails = 0;
+    paintFix(j);
+    if (j.running) { fixTimer = setTimeout(() => followFix(visit), 1500); return; }
+    const failed = j.steps.filter((s) => s.state === "fail").length;
+    // 交给应用的还在做：网关没再核（核了也是旧结果），进度留在这里，不换回旧的核对结果（0.6.11 真机）
+    if (j.steps.some((s) => s.state === "handed")) return toast(t("交给应用的步骤还在进行，做完后再点「核对记录」"), !!failed);
+    toast(failed ? t("修补结束，有 {n} 步没成", { n: failed }) : t("修补结束"), !!failed);
+    // 结果停留几秒给人看清，再换回最新的核对结果（网关已经自动再核过）
+    fixTimer = setTimeout(async () => { if (live()) { const r = await loadReconcile(false); if (r && live()) paintReconcile(r, true); } }, failed ? 8000 : 3000);
+  }
+  $("reconcile-box").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-rcfix]");
+    if (!b || b.disabled) return;
+    const all = b.dataset.rcfix === "all", box = $("reconcile-box");
+    const list = all ? (box._fixable || []) : [{ msg: b.dataset.msg, act: b.dataset.act }];
+    const plan = [...new Set(list.map((f) => "· " + f.msg + "\n   → " + fixWhat(f.act)))].join("\n");
+    if (!confirm((all ? t("按下面的顺序修补，做完自动再核对一次：") : t("修补这一项：")) + "\n\n" + plan + "\n\n" + t("重装要联网下载；你自己的文件、会话和设置不受影响。继续？"))) return;
+    const visit = setVisit;
+    b.disabled = true;
+    const r = await post("/api/reconcile/fix", { keys: all ? "all" : [b.dataset.rcfix] }).catch((err) => ({ ok: false, message: err.message }));
+    if (!r.ok) { b.disabled = false; return toast(r.message || t("失败"), true); }
+    if (setVisible("trouble", visit)) { paintFix(r); fixTimer = setTimeout(() => followFix(visit), 1000); }
+  });
   async function loadReconcile(run) {
+    const visit = setVisit, live = () => setVisible("trouble", visit);
+    if (!live()) return;
     const r = await api("/api/reconcile" + (run ? "?run=1" : "")).catch(() => null);
+    if (!live()) return;
     if (r) paintReconcile(r, run);
+    // 修补还在跑（比如关掉设置再打开）：接着显示进度
+    if (r?.supported) sameGet("/api/reconcile/fix").then((j) => { if (j?.ok && j.running) followFix(visit, j); }).catch(() => {});
     return r;
   }
   $("btn-reconcile").addEventListener("click", async () => {
-    const box = $("reconcile-box");
-    if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
-    toast(t("正在核对…"));
-    const r = await loadReconcile(true);
-    if (!r) toast(t("核对失败"), true);
-    else if (!r.supported) toast(t("这里没有工具包，不用核对"));
+    const btn = $("btn-reconcile");
+    if (btn.disabled) return;
+    // 按钮是「核对」：已有结果时点它也要重新核，不能第一次只把面板收起来（195-M.6）
+    const visit = setVisit;
+    btn.disabled = true;
+    try {
+      toast(t("正在核对…"));
+      const r = await loadReconcile(true);
+      if (!setVisible("trouble", visit)) return;
+      if (!r) toast(t("核对失败"), true);
+      else if (!r.supported) toast(t("这里没有工具包，不用核对"));
+    } finally { btn.disabled = false; }
+  });
+  // 本机自检（195-M.1）：看上次结果，点「重新自检」不等过期立刻重跑；跑着的时候每 5 秒刷新一次
+  let envFactsTimer = 0, envFactsRunning = false, envFactsFails = 0;
+  function paintEnvFacts(r, visit) {
+    $("envfacts-row").classList.toggle("hidden", !r.supported);
+    const el = $("envfacts-state"), b = $("btn-envfacts");
+    envFactsRunning = !!r.running;
+    envFactsFails = 0;
+    b.disabled = !!r.running;
+    const why = { timeout: t("超时了"), empty: t("没有输出") };
+    const lines = [];
+    if (r.running) lines.push(`<div>${esc(t("正在自检…（要一两分钟）"))}</div>`);
+    if (r.at) lines.push(`<div>${esc(t("上次 {time}：通过 {pass} 项，失败 {fail} 项", { time: new Date(r.at).toLocaleString(), pass: r.pass, fail: r.fail.length }))}${r.stale ? " · " + esc(t("工具包或应用更新前测的")) : ""}</div>`);
+    else if (!r.running) lines.push(`<div>${esc(t("还没有自检结果"))}</div>`);
+    if (r.error && !r.running) lines.push(`<div class="warn">${esc(t("上次没跑出结果：{why}", { why: why[r.error] || r.error }))}</div>`);
+    if (r.fail.length) lines.push(`<details><summary>${esc(t("失败项"))}</summary>${r.fail.map((f) => `<div><code>${esc(f)}</code></div>`).join("")}</details>`);
+    el.innerHTML = lines.join("");
+    clearTimeout(envFactsTimer);
+    if (r.running) envFactsTimer = setTimeout(() => { if (setVisible("trouble", visit)) loadEnvFacts(); }, 5000);
+  }
+  async function loadEnvFacts() {
+    const visit = setVisit;
+    if (!setVisible("trouble", visit)) return;
+    const r = await sameGet("/api/env-facts").catch(() => null);
+    if (!setVisible("trouble", visit)) return;
+    if (r) return paintEnvFacts(r, visit);
+    if (envFactsRunning) {
+      if (++envFactsFails <= 6) envFactsTimer = setTimeout(() => { if (setVisible("trouble", visit)) loadEnvFacts(); }, 5000);
+      else { envFactsRunning = false; $("btn-envfacts").disabled = false; }
+    }
+  }
+  $("btn-envfacts").addEventListener("click", async () => {
+    const btn = $("btn-envfacts");
+    if (btn.disabled) return;
+    const visit = setVisit;
+    btn.disabled = true;
+    const r = await post("/api/env-facts/rerun").catch((e) => (toast(e.message, true), null));
+    if (r && setVisible("trouble", visit)) paintEnvFacts(r, visit);
+    else btn.disabled = false;
   });
   const LEDGER_KIND = () => ({ verify: t("校验"), repair: t("修复"), install: t("安装"), uninstall: t("卸载"), recover: t("恢复"), "safe-mode": t("安全模式"), logs: t("日志") });
   $("btn-ledger").addEventListener("click", async () => {
@@ -1213,10 +1838,20 @@
 
 
   // ── 常用指令（0.4.20）：commands 目录里的 <名字>.md，两个范围（所有项目 / 本项目），和 Hooks 那节一样用小标签切 ──
-  const UC = { data: null, scope: localStorage.getItem("cc.cmdScope") || "user", edit: null };
+  const UC = { data: null, scope: localStorage.getItem("cc.cmdScope") || "user", edit: null, saving: false };
   const ucScope = () => UC.data && UC.data.scopes.find((s) => s.scope === UC.scope);
   async function loadExtCmds() {
-    try { UC.data = await api("/api/commands"); } catch (e) { $("ext-cmds").innerHTML = `<div class="tiny">${esc(e.message)}</div>`; return; }
+    const ok = extLatest("ext-cmds");
+    try {
+      const d = await api("/api/commands");
+      if (!ok()) return;
+      UC.data = d;
+    } catch (e) {
+      if (!ok()) return;
+      if (UC.data) return toast(e.message, true);
+      $("ext-cmds").innerHTML = `<div class="tiny">${esc(e.message)}</div>`;
+      return;
+    }
     renderCmds();
   }
   function renderCmds() {
@@ -1261,30 +1896,40 @@
   $("ext-c-new").addEventListener("click", () => ucForm(null));
   $("ext-cmd-sec").addEventListener("click", async (e) => {
     const chip = e.target.closest("[data-cscope]");
-    if (chip) { UC.scope = chip.dataset.cscope; localStorage.setItem("cc.cmdScope", UC.scope); if (UC.edit != null) ucClose(); return renderCmds(); }
+    if (chip) { if (UC.saving) return; UC.scope = chip.dataset.cscope; localStorage.setItem("cc.cmdScope", UC.scope); if (UC.edit != null) ucClose(); return renderCmds(); }
     const b = e.target.closest("[data-uc]"); if (!b) return;
     const sc = ucScope(), it = b.closest(".uc-item"), c = it && sc ? sc.items[+it.dataset.i] : null;
     const act = b.dataset.uc;
-    if (act === "use" && c) { closePage(); inputEl.value = "/" + c.name + " "; autoGrow(); inputEl.focus(); return; }
-    if (act === "edit" && c) return ucForm(c);
+    // 发行版把指令经合成插件交给 Claude，实际名字是 /user:<名字>；插入裸名会展开不了（195-J.6）
+    // 插到光标处，别把还没发的草稿整个盖掉（196 输入框域；insertAtCursor 是输入框统一入口）
+    if (act === "use" && c) { closePage(); insertAtCursor((UC.data && UC.data.sealed ? "/user:" : "/") + c.name); inputEl.focus(); return; }
+    if (act === "edit" && c) { if (UC.saving) return; return ucForm(c); }
     if (act === "del" && c) {
+      if (UC.saving || b.disabled) return;
       if (!confirm(t("删除指令 /{name}？", { name: c.name }))) return;
-      const r = await post("/api/commands/del", { scope: UC.scope, dir: UC.data.workspace, name: c.name }).catch((err) => ({ ok: false, message: err.message }));
-      if (!r.ok) return toast(r.message, true);
-      if (MO.on() && it.animate) await it.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${MO.rtl() ? 24 : -24}px)` }], { duration: 155, easing: "cubic-bezier(.4,0,1,1)", fill: "forwards" }).finished.catch(() => {});
-      await loadExtCmds(); loadCaps();
+      UC.saving = true; b.disabled = true;
+      try {
+        const r = await post("/api/commands/del", { scope: UC.scope, dir: UC.data?.workspace || view.cwd || "", name: c.name }).catch((err) => ({ ok: false, message: err.message }));
+        if (!r.ok) return toast(r.message, true);
+        if (MO.on() && it.animate) await it.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateX(${MO.rtl() ? 24 : -24}px)` }], { duration: 155, easing: "cubic-bezier(.4,0,1,1)", fill: "forwards" }).finished.catch(() => {});
+        await loadExtCmds(); loadCaps();
+      } finally { UC.saving = false; b.disabled = false; }
       return;
     }
-    if (act === "f-cancel") return ucClose();
+    if (act === "f-cancel") { if (UC.saving) return; return ucClose(); }
     if (act === "f-save") {
+      if (UC.saving || b.disabled) return;
       const f = $("cmd-form"), q = (k) => f.querySelector(`[data-f="${k}"]`).value;
-      const body = { scope: UC.scope, dir: UC.data.workspace, name: q("name").trim().replace(/^\//, ""), description: q("description"), hint: q("hint"), body: q("body") };
+      const body = { scope: UC.scope, dir: UC.data?.workspace || view.cwd || "", name: q("name").trim().replace(/^\//, ""), description: q("description"), hint: q("hint"), body: q("body") };
       if (UC.edit) { if (UC.edit !== body.name) body.oldName = UC.edit; } else body.fresh = true;
-      const r = await post("/api/commands/save", body).catch((err) => ({ ok: false, message: err.message }));
-      if (!r.ok) return toast(t("保存失败：{msg}", { msg: t(r.message || "") }), true);
-      toast(t("已保存 /{name}，输入框里打 / 就能用", { name: r.name }));
-      ucClose(); await loadExtCmds(); loadCaps();
-      const row = [...document.querySelectorAll("#ext-cmds .uc-item .mono")].find((x) => x.textContent === "/" + r.name);
-      if (row) MO.play(row.closest(".uc-item"), "mo-in-rise", 1400);
+      UC.saving = true; b.disabled = true;
+      try {
+        const r = await post("/api/commands/save", body).catch((err) => ({ ok: false, message: err.message }));
+        if (!r.ok) return toast(t("保存失败：{msg}", { msg: t(r.message || "") }), true);
+        toast(t("已保存 /{name}，输入框里打 / 就能用", { name: r.name }));
+        ucClose(); await loadExtCmds(); loadCaps();
+        const row = [...document.querySelectorAll("#ext-cmds .uc-item .mono")].find((x) => x.textContent === "/" + r.name);
+        if (row) MO.play(row.closest(".uc-item"), "mo-in-rise", 1400);
+      } finally { UC.saving = false; b.disabled = false; }
     }
   });

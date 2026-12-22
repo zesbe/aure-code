@@ -6,7 +6,31 @@
         unreachable: ["err", t("连不上应用的后台服务")],
   };
   const SETUP_BUSY = ["downloading", "installing", "connecting", "pairing", "starting", "permission"];
-  let privPoll = null;
+  let privPoll = null, privSplitBusy = false;
+  function paintSplitPairing(st) {
+    const split=st.splitPairing;
+    const supported=split?.supported===true&&Number.isInteger(split.sdk)&&split.sdk>=24;
+    $("priv-split").classList.toggle("hidden",!supported||st.setup?.phase!=="pairing");
+    $("priv-split-settings").disabled=privSplitBusy||split?.phase==="opening";
+    $("priv-split-state").textContent=split?.message||t("通知栏不便输入时，可先分屏并排打开系统设置，再点开配对码弹窗。");
+  }
+  $("priv-split-settings").addEventListener("click",async()=>{
+    if(privSplitBusy||$("priv-split-settings").disabled)return;
+    privSplitBusy=true;$("priv-split-settings").disabled=true;
+    $("priv-split-state").textContent=t("正在分屏打开设置…");
+    try {
+      const result=await appPost("/api/app/shz_split_settings",{});
+      if(result?.message)$("priv-split-state").textContent=result.message;
+    }finally{privSplitBusy=false;await loadPriv();}
+  });
+  // 这些按钮背后是原生跳转 / priv 调用：失败会回 200 + {ok:false}，以前只接网络错误，用户点了没反应（195-N.7）
+  const appPost = async (url, body) => {
+    try {
+      const r = await post(url, body);
+      if (r && r.ok === false) toast(t("操作失败：{msg}", { msg: r.message || "?" }), true);
+      return r;
+    } catch (e) { toast(e.message, true); return null; }
+  };
   // 各家系统里"允许后台运行"的位置。红魔/中兴为实测，其余是常见路径
   const BG_HOW = {
         nubia: t("红魔 / 努比亚：应用信息 → 应用的电池用量 → 电池优化 → <b>后台运行：允许</b>（<b>自启动</b>也选允许，开机激活 Shizuku、更新后自动恢复都靠它）"),
@@ -30,30 +54,42 @@
   }
   $("bg-actions").addEventListener("click", async (e) => {
     const act = e.target.dataset && e.target.dataset.act;
-    if (act === "appsettings") post("/api/app/open_app_settings").catch(() => {});
+    if (act === "appsettings") appPost("/api/app/open_app_settings");
     if (act === "ack") { const st = await post("/api/app/freeze_ack").catch(() => null); if (st) renderBg(st.frozen); }
   });
 
+  let privBusy = false;
   async function loadPriv() {
+    const visit = setVisit, cat = setCatOpen;
+    if ((cat !== "device" && cat !== "run") || !setVisible(cat, visit)) return;
     let st;
-    try { st = await api("/api/priv/status"); } catch { return; }
-    if (st.state === "unsupported") return;          // 旧版：没有这项集成
-    renderBg(st.frozen);
-    $("priv-field").classList.remove("hidden");
+    try { st = await api("/api/priv/status"); } catch (e) {
+      if (!setVisible(cat, visit) || cat === "run") return;
+      // 已经画出过卡片（例如正在填配对码或瞬时 502）就保留原状并在后台重拉；
+      // 首次打开就遇到 502 不能直接 return 把整张 Shizuku 卡片留在 hidden，按 unreachable 画出来并自动重试
+      if (!$("priv-field").classList.contains("hidden")) { privLater(2000, visit); return; }
+      st = { state: "unreachable", message: (e && e.message) || "" };
+    }
+    if (!setVisible(cat, visit)) return;
+    if (cat === "run") { renderBg(st.frozen); return; }
+    $("priv-field").classList.toggle("hidden", st.state === "unsupported");
+    if (st.state === "unsupported") { privBusy = false; return; }          // 旧版：没有这项集成
+    paintSplitPairing(st);
     const el = $("priv-state");
     if (st.state === "ok") {
       el.className = "prov-state ok";
-      el.textContent = t("✓ 已就绪 · 以 {who} 身份执行", { who: st.uid === 0 ? "root" : st.uid === 2000 ? "shell" : "uid " + st.uid }) + (st.version ? " · Shizuku v" + st.version : "");
+      el.textContent = t("✓ 已就绪 · 以 {who} 身份执行", { who: st.uid === 0 ? "root" : st.uid === 2000 ? "shell" : "uid " + st.uid }) + (st.sui ? " · Sui" : st.version ? " · Shizuku v" + st.version : "");
     } else {
       const [cls, txt] = PRIV_TEXT[st.state] || ["err", st.message || t("状态未知")];
       el.className = "prov-state " + cls;
-      el.textContent = txt + (st.lastPermission === "denied" ? t("（上次被拒绝了）") : "");
+      el.textContent = txt + (st.state === "unreachable" && st.message ? "（" + st.message + "）" : "") + (st.lastPermission === "denied" ? t("（上次被拒绝了）") : "");
     }
     // 一键安装 / 激活的进度
     const su = st.setup || { phase: "idle" };
     const busy = SETUP_BUSY.includes(su.phase);
+    privBusy = busy;
     const se = $("priv-setup");
-    const showSetup = su.message && !(st.state === "ok" && su.phase !== "done");
+    const showSetup = su.message && (st.state !== "ok" || ["done", "need_wifi", "pairing"].includes(su.phase));
     se.classList.toggle("hidden", !showSetup);
     if (showSetup) {
       se.className = "prov-state " + (su.phase === "error" ? "err" : su.phase === "done" ? "ok" : "warn");
@@ -68,13 +104,18 @@
         `<button class="btn sm ghost" data-act="open">${t("打开 Shizuku")}</button>` :
       st.state === "no_permission" ? `<button class="btn sm" data-act="request">${t("授权给 cccodroid")}</button>` : "";
     // Shizuku 在跑，但没有（或已失效的）无线调试配对：重启后就没法自动激活。这种情况平时看不出来，主动提示
-    if (st.state === "ok" && wl && !st.paired && !busy) {
+    const pairingWasLost = st.pairOk === 0 || (!st.paired && st.pairedBefore);
+    const adbNeedsRepair = st.adbKeepalive && (pairingWasLost || ["unauthorized", "unavailable"].includes(st.adbKeepaliveState));
+    if (st.state === "ok" && wl && !st.paired && !busy && su.phase !== "need_wifi") {
       se.classList.remove("hidden");
       se.className = "prov-state warn";
-      se.textContent = st.pairOk === 0
+      se.textContent = pairingWasLost
                 ? t("无线调试里 cccodroid 的配对已被取消：现在还能用，但重启手机后没法自动激活。")
         : t("Shizuku 不是由 cccodroid 激活的：重启手机后 cccodroid 没法自动激活它。配对一次即可。");
-      $("priv-actions").insertAdjacentHTML("afterbegin", `<button class="btn sm" data-act="repair">${st.pairOk === 0 ? t("重新配对") : t("配对")}</button>`);
+    }
+    const needsFirstPair = !st.paired && !pairingWasLost;
+    if (st.state === "ok" && wl && !busy && (needsFirstPair || adbNeedsRepair)) {
+      $("priv-actions").insertAdjacentHTML("afterbegin", `<button class="btn sm" data-act="repair">${adbNeedsRepair ? t("重新配对") : t("配对")}</button>`);
     }
     // 说的是「这次开机」，允许了自启动也要等下次开机才会消失；点「已允许」就收起到下次开机
     if (st.bootMissed && !(st.bootAt && Math.abs(st.bootAt - (+localStorage.getItem("cc.bootAck") || 0)) <= 1)) {
@@ -97,13 +138,58 @@
       (st.dev ? "" : `<button class="btn sm ghost" data-act="audit">${t("特权命令记录")}</button>`));
     $("priv-auto-row").classList.toggle("hidden", !(wl && st.paired));
     $("priv-auto").checked = !!st.autostart;
+    $("priv-adb-keepalive-row").classList.toggle("hidden", !st.adbKeepaliveSupported || !!st.dev);
+    const adbKeepalive = $("priv-adb-keepalive");
+    if (!adbKeepalive.dataset.saving) {
+      adbKeepalive.checked = !!st.adbKeepalive;
+      adbKeepalive.disabled = !st.adbKeepalive && !(st.wss && st.paired);
+    }
+    $("priv-adb-keepalive-state").textContent = !st.adbKeepalive ? "" : ({
+      ready: t("本机 ADB 通道已就绪"),
+      preparing: t("正在建立本机 ADB 通道…"),
+      conflict: t("系统正在使用另一个 ADB 端口。"),
+      waiting: t("等待本机 ADB 通道。手机重启后请先连 Wi-Fi 激活 Shizuku。"),
+      binder: t("ADB 已连接，等待 Shizuku 授权就绪。"),
+      unauthorized: t("本机 ADB 尚未获系统授权。请检查系统调试授权，需要时重新配对。"),
+      unavailable: t("本机 ADB 通道暂不可用，将自动重试。如果调试授权已撤销，可重新配对。"),
+    })[st.adbKeepaliveState] || "";
+    adbKeepalive.setAttribute("aria-label", t("无线 ADB 保活"));
     $("priv-ka-row").classList.toggle("hidden", !!st.dev);
     $("priv-ka-row").style.opacity = st.state === "ok" ? "1" : ".45";
     $("priv-ka").disabled = st.state !== "ok";
     $("priv-ka").checked = !!st.keepalive;
-    // 安装、配对、启动都在进行时自己刷新（设置页开着才刷）
+    $("priv-na-row").classList.toggle("hidden", !!st.dev);
+    $("priv-na-row").style.opacity = st.state === "ok" ? "1" : ".45";
+    $("priv-na").disabled = st.state !== "ok";
+    $("priv-na").checked = !!st.noask;
+    // 时长只在关着时能选：开着时改它没意义（要关了再开才按新时长算）
+    const duration = $("priv-na-hours");
+    if (Array.isArray(st.noaskDurations) && st.noaskDurations.length) {
+      const current = duration.value;
+      duration.replaceChildren(...st.noaskDurations.map(({ minutes, label }) => new Option(label, String(minutes))));
+      const hasOption = (value) => st.noaskDurations.some(({ minutes }) => String(minutes) === value);
+      if (st.noask) {
+        const active = String(st.noaskMinutes);
+        if (hasOption(active)) duration.value = active;
+        else {
+          duration.add(new Option(t("未知"), ""));
+          duration.value = "";
+        }
+      } else duration.value = hasOption(current) ? current : "1440";
+    }
+    duration.disabled = st.state !== "ok" || !!st.noask;
+    // 免确认限时（打开时选，1 小时到 7 天，应用侧到点自动关）：开着时写上到什么时候
+    const naOut = $("priv-na-result");
+    if (st.noask && st.noaskUntil) { naOut.className = "prov-state warn"; naOut.textContent = t("已打开，{t} 自动关闭", { t: new Date(st.noaskUntil).toLocaleString() }); naOut.dataset.until = "1"; }
+    else if (naOut.dataset.until) { naOut.textContent = ""; delete naOut.dataset.until; }
+    // 安装、配对、启动继续在后台执行，只在设备分类里跟进状态；连不上网关时也 2 秒自动重拉自愈。
     clearTimeout(privPoll);
-    if (busy && pageOn("settings")) privPoll = setTimeout(loadPriv, 1500);
+    if (busy || st.adbKeepalive || st.state === "unreachable") privLater(busy ? 1500 : st.state === "unreachable" ? 2000 : 5000, visit);
+  }
+  function privLater(ms, visit = setVisit) {
+    if (!setVisible("device", visit)) return;
+    clearTimeout(privPoll);
+    privPoll = setTimeout(() => { if (setVisible("device", visit)) loadPriv(); }, ms);
   }
   // 经 priv 执行过的命令（谁发起、命令、退出码、用时）。再点一次收起
   const privBy = (k) => ({ claude: "Claude", terminal: t("终端"), gateway: "cccodroid", "cc-mem": t("内存管家"), other: t("其他") })[k] || k;
@@ -124,21 +210,29 @@
         }).join("");
     } catch (e) { box.textContent = e.message; }
   }
+  let privReqGen = 0;
   $("priv-actions").addEventListener("click", async (e) => {
     const act = e.target.dataset && e.target.dataset.act;
     if (!act) return;
-    if (act === "open") await post("/api/priv/open").catch(() => {});
-    if (act === "appsettings") return post("/api/app/open_app_settings").catch(() => {});
+    if (act === "open") await appPost("/api/priv/open");
+    if (act === "appsettings") return appPost("/api/app/open_app_settings");
     if (act === "audit") return togglePrivAudit();
     // 原地换成一句确认、不重排：整段收起会让下面的开关挪到手指底下被误点。下次打开设置页才真正消失
     if (act === "bootack") { localStorage.setItem("cc.bootAck", e.target.dataset.boot); $("priv-setup").textContent = t("好的，下次开机后再检查。"); e.target.disabled = true; return; }
-    if (act === "repair") { await post("/api/app/shz_repair").catch((e2) => toast(e2.message, true)); return setTimeout(loadPriv, 500); }
-    if (act === "activate") { await post("/api/app/shz_activate").catch((e2) => toast(e2.message, true)); return setTimeout(loadPriv, 500); }
+    const visit = setVisit;
+    if (act === "repair") { await appPost("/api/app/shz_repair"); return privLater(500, visit); }
+    if (act === "activate") { await appPost("/api/app/shz_activate"); return privLater(500, visit); }
     if (act === "request") {
+      const myGen = ++privReqGen;
       const r = await post("/api/priv/request").catch((e2) => ({ message: e2.message }));
+      if (myGen !== privReqGen) return;
       toast(r.message || t("已请求"));
-      // 授权对话框在 Shizuku 那边弹，回来后多刷几次
-      for (let i = 0; i < 10; i++) { await new Promise((ok) => setTimeout(ok, 1500)); await loadPriv(); if ($("priv-state").classList.contains("ok")) break; }
+      // 授权对话框在 Shizuku 那边弹，回来后多刷几次（串行防重叠轮询）
+      for (let i = 0; i < 10 && myGen === privReqGen && setVisible("device", visit); i++) {
+        await new Promise((ok) => setTimeout(ok, 1500));
+        if (myGen !== privReqGen || !setVisible("device", visit)) break;
+        await loadPriv(); if ($("priv-state").classList.contains("ok")) break;
+      }
       return;
     }
     loadPriv();
@@ -150,21 +244,63 @@
     const port = $("priv-port").value.replace(/\D/g, "");
     // 端口必填：只按自动发现的端口发码，别的应用冒充配对服务就能把码骗走（审查 v0.5.4 H1-1）
     if (port.length < 4) return toast(t("把配对框里的端口也填上（冒号后面那串数字）"), true);
+    const visit = setVisit;
     $("priv-code").value = "";
     await post("/api/app/shz_pair", { code: code + " " + port }).catch((e2) => toast(e2.message, true));
-    setTimeout(loadPriv, 500);
+    privLater(500, visit);
   });
-  $("priv-auto").addEventListener("change", (e) => post("/api/app/shz_autostart", { enable: e.target.checked }).catch(() => {}));
+  // 打开要在原生对话框里点头（再验一次锁屏存档）：没允许时开关按实际状态弹回去
+  $("priv-auto").addEventListener("change", (e) => {
+    const visit = setVisit;
+    const body = { enable: e.target.checked };
+    if (body.enable) Object.assign(body, deviceConsentTicket(e, "shz_autostart", "1"));
+    post("/api/app/shz_autostart", body).catch(() => {}).finally(() => privLater(300, visit));
+  });
+
+  $("priv-adb-keepalive").addEventListener("change", async (e) => {
+    const visit = setVisit, input = e.target, enable = input.checked;
+    input.disabled = true;
+    input.dataset.saving = "1";
+    try {
+      const body = { enable };
+      if (enable) Object.assign(body, deviceConsentTicket(e, "shz_adb_keepalive", "1"));
+      const r = await post("/api/app/shz_adb_keepalive", body);
+      if (!r.ok) throw new Error(r.message);
+    } catch (err) {
+      input.checked = !enable;
+      toast(err.message, true);
+    } finally {
+      delete input.dataset.saving;
+      privLater(200, visit);
+    }
+  });
 
   // ── 更新：应用本体 / 开发工具包 / Claude Code ──
     const UPD_TEXT = { uptodate: t("已是最新"), available: t("有新版本"), downloading: t("下载中"), ready: t("已下载，待安装"), installing: t("安装中"), error: t("出错"), unknown: t("未检查"), verifying: t("校验中"), damaged: t("已损坏"), missing: t("未安装") };
   let updPoll = null;
   let updFollowUntil = 0;
   const followUpd = () => { updFollowUntil = Date.now() + 15000; };
-  let lastUpd = {};
+  let lastUpd = {}, orphanVisit = -1, updRev = 0;
+  function readUpdateStatus() {
+    const rev = updRev;
+    return viewRead("update-status", rev, () => rev === updRev, async () => {
+      const st = await api("/api/app/upd_status");
+      if (rev !== updRev) return;
+      if (st?.ok && st.items) lastUpd = st;   // 菜单 / 日志只消费状态，不启动更新页的轮询。
+      return st;
+    });
+  }
+  function updLater(ms, visit = setVisit) {
+    if (!setVisible("update", visit)) return;
+    clearTimeout(updPoll);
+    updPoll = setTimeout(() => { if (setVisible("update", visit)) loadUpd(); }, ms);
+  }
   // 升级工具包时留下的旧程序（网关启动时隔离到 files/orphans-<日期>/，14 天后自动删）：有就提一句，给个立即删
   async function loadOrphans() {
+    const visit = setVisit;
+    if (!setVisible("update", visit)) return;
     const r = await api("/api/orphans").catch(() => null);
+    if (!setVisible("update", visit)) return;
     const el = $("upd-orphans");
     const n = r && r.ok ? r.dirs.reduce((a, d) => a + d.count, 0) : 0;
     el.classList.toggle("hidden", !n);
@@ -180,13 +316,46 @@
       loadOrphans();
     };
   }
-  async function loadUpd() {
+  // 更新状态取不到时不能把整个分类藏掉（用户会以为没有更新功能）；明确说失败、给重试（195-M.8）
+  function updFailed(msg) {
+    $("upd-field").classList.remove("hidden");
+    // 还没有成功过：画错误和重试；已经有旧结果就留着旧行，但底部补一个重试
+    if (!lastUpd.items) {
+      $("upd-items").innerHTML = `<div class="tiny err">${esc(t("取不到更新状态：{msg}", { msg }))}</div>
+        <div class="it-acts"><button class="btn ghost sm" id="upd-retry">${t("重试")}</button></div>`;
+    } else if (!$("upd-retry")) {
+      $("upd-items").insertAdjacentHTML("beforeend", `<div class="it-acts"><button class="btn ghost sm" id="upd-retry">${t("重试")}</button></div>`);
+    }
+    $("upd-last").textContent = "✗ " + msg;
+    const rt = $("upd-retry"); if (rt) rt.onclick = () => loadUpd();   // 反复失败也只挂一个监听
+  }
+  let updWasMoving = false;
+  async function loadUpd(changed = false) {
+    if (changed) updRev++;
+    const visit = setVisit, rev = updRev;
+    const live = () => setVisible("update", visit) && rev === updRev;
+    if (!live()) return;
+    if ($("upd-notices")) $("upd-notices").checked = !state.settings || state.settings.remoteNotices !== false;
+    if ($("upd-ghproxy")) $("upd-ghproxy").checked = !!(state.settings && state.settings.ghProxy);
     let st;
-    try { st = await api("/api/app/upd_status"); } catch { return; }
-    if (!st.ok || !st.items) return;                 // 旧版 / 开发端：没有这项
-    lastUpd = st;
+    try { st = await readUpdateStatus(); }
+    catch (e) {
+      if (live()) {
+        updFailed(e.message || "?");
+        if (updWasMoving || Date.now() < updFollowUntil) updLater(2000, visit);
+      }
+      return;
+    }
+    if (!live() || !st) return;
+    if (st?.ok === false && st.message && st.state !== "unsupported") {
+      updFailed(st.message);
+      if (updWasMoving || Date.now() < updFollowUntil) updLater(2000, visit);
+      return;
+    }
+    if (!st?.ok || !st.items) { updWasMoving = false; $("upd-field").classList.add("hidden"); return; }
     $("upd-field").classList.remove("hidden");
     $("upd-auto").checked = !!st.auto;
+    if ($("upd-ghproxy") && st.ghProxy !== undefined) $("upd-ghproxy").checked = !!st.ghProxy;
     $("upd-channel").value = st.channel === "pinned" ? "pinned" : st.channel || "stable";
     // 安装包方案（28 / 36）：老外壳没有这几个字段就不显示
     $("upd-flavor-row").classList.toggle("hidden", !st.flavor);
@@ -228,12 +397,14 @@
     const v = st.verify;
     if (v && v.manifest && (v.missing || v.changed) && (v.samples || []).length)
       $("upd-items").insertAdjacentHTML("beforeend", `<pre class="tiny mono" style="white-space:pre-wrap;margin:6px 0 0;color:var(--fg3)">${esc(v.samples.join("\n"))}${v.missing + v.changed > v.samples.length ? "\n…" : ""}</pre>`);
-    loadOrphans();
+    if (orphanVisit !== visit) { orphanVisit = visit; loadOrphans(); }
     $("upd-last").textContent = st.checking ? t("检查中…") : st.error ? "✗ " + st.error
       : st.lastCheck ? t("上次检查：{at}", { at: new Date(st.lastCheck).toLocaleString() }) : t("还没检查过");
     clearTimeout(updPoll);
+    updWasMoving = !!(moving || st.checking);
     // 点完按钮 / 换完渠道后的一小段时间也接着刷：后台的检查、换版本要过一会儿才开始，只看「正在进行」会漏掉结果
-    if ((moving || st.checking || Date.now() < updFollowUntil) && pageOn("settings")) updPoll = setTimeout(loadUpd, 1500);
+    if (moving || st.checking || Date.now() < updFollowUntil) updLater(1500, visit);
+    return st;
   }
   /** Claude Code 版本选单：跟随 stable / latest，或固定到某一版（固定后自动更新、检查更新都不动它） */
   async function openClaudeVersions() {
@@ -259,9 +430,11 @@
     const chBox = m.querySelector(".ccv-ch"), list = m.querySelector(".mp-list"), q = m.querySelector(".mp-q");
     const ver = info.verified || {}, bad = info.bad || {};
     // 验证状态：验过的写上在哪台设备上验的；有问题的给出原因（维护者经 cccodroid.net 发布的签名记录，见 gw/ccverified.mjs）
-    const vTip = (v) => ver[v] ? t("真机验证过：{who}", { who: ver[v].map((r) => `${r.device} · Android ${r.android}（${r.at}）`).join("；") }) : "";
+    // 网关已把 targetSdk 传下来：28 包和 36 包走的执行方式不同，验过的是哪一种要写出来（构建报告第四节）
+    const sdk = (r) => (r.targetSdk ? ` · targetSdk ${r.targetSdk}` : "");
+    const vTip = (v) => ver[v] ? t("真机验证过：{who}", { who: ver[v].map((r) => `${r.device} · Android ${r.android}${sdk(r)}（${r.at}）`).join("；") }) : "";
     // 标记后面直接写在哪台设备上验的（手机上长按看不到 title）：第一台 + 「等 N 台」
-    const okMark = (v) => `<b class="ccv-ok">${t("已验证")}</b> · ${esc(`${ver[v][0].device} · Android ${ver[v][0].android}`)}${ver[v].length > 1 ? " " + esc(t("等 {n} 台", { n: ver[v].length })) : ""}`;
+    const okMark = (v) => `<b class="ccv-ok">${t("已验证")}</b> · ${esc(`${ver[v][0].device} · Android ${ver[v][0].android}${sdk(ver[v][0])}`)}${ver[v].length > 1 ? " " + esc(t("等 {n} 台", { n: ver[v].length })) : ""}`;
     const badLine = (v) => bad[v] ? `<small class="ccv-bad">${esc(t("有已知问题：{why}", { why: bad[v].text }) + (bad[v].fixed ? " · " + t("{v} 已修", { v: bad[v].fixed }) : ""))}</small>` : "";
     const chRow = (ch, v, sub) => `<button type="button" class="mp-item${mode === ch ? " cur" : ""}" data-ch="${ch}"${vTip(v) ? ` title="${esc(vTip(v))}"` : ""}><span>${t("跟随 {ch}", { ch })}${v ? " · " + esc(v) : ""}</span><small>${esc(sub)}${v && ver[v] ? " · " + okMark(v) : v && !bad[v] ? " · " + t("还没验证") : ""}</small>${badLine(v)}</button>`;
     chBox.innerHTML = chRow("stable", info.stable, t("官方稳定渠道")) + chRow("latest", info.latest, t("最新发布，比 stable 新，也可能没那么稳"));
@@ -291,13 +464,14 @@
         const r2 = await post("/api/app/upd_apply", { item: "claude", version: ch === "pinned" ? v : ch }).catch((e2) => ({ ok: false, message: e2.message }));
         toast(r2.message || (r2.ok ? t("开始") : t("失败")), !r2.ok);
       } else toast(r.ok === false ? (r.message || t("失败")) : ch === "pinned" ? t("已固定到 {v}，正在切换", { v }) : t("已改为跟随 {ch}", { ch }), r.ok === false);
-      followUpd(); setTimeout(loadUpd, 500);
+      followUpd(); updRev++; updLater(500);
     });
   }
   $("upd-items").addEventListener("click", async (e) => {
-    const item = e.target.dataset && e.target.dataset.item;
-    if (!item) return;
-    const act = e.target.dataset.act;
+    const btn = e.target.closest && e.target.closest("button[data-item]");
+    const item = btn ? btn.dataset.item : (e.target.dataset && e.target.dataset.item);
+    if (!item || (btn && btn.disabled)) return;
+    const act = btn ? btn.dataset.act : e.target.dataset.act;
     if (act === "pick" || act === "versions") { openClaudeVersions(); return; }   // 卸载后重装、平时换版本：都走版本选单
     if (act === "uninstall") {
       const msg = item === "devkit"
@@ -314,20 +488,44 @@
     }
     if (act === "verify" || act === "repair") {
       if (act === "repair" && !confirm(t("修复开发工具包？\n\n会重新下载当前这一版你装着的部分（断点续传）并重装，装的时候暂停服务 1–2 分钟。\n你用 pip / npm -g 装进工具包的东西会被保留。"))) return;
-      const r = await post(act === "verify" ? "/api/app/upd_verify" : "/api/app/upd_repair", { full: true }).catch((e2) => ({ ok: false, message: e2.message }));
-      toast(r.message || (r.ok ? t("开始") : t("失败")), !r.ok);
-      followUpd(); setTimeout(loadUpd, 500);
+      if (btn) btn.disabled = true;
+      try {
+        const r = await post(act === "verify" ? "/api/app/upd_verify" : "/api/app/upd_repair", { full: true }).catch((e2) => ({ ok: false, message: e2.message }));
+        toast(r.message || (r.ok ? t("开始") : t("失败")), !r.ok);
+        followUpd(); updRev++; updLater(500);
+      } finally { if (btn && btn.isConnected) btn.disabled = false; }
       return;
     }
     if (item === "devkit" && !confirm(t("更新开发工具包？\n\n要下多少见这一项旁边标的大小（断点续传），装的时候会暂停服务 1–2 分钟。\n你用 pip / npm -g 装进工具包的东西会被保留。"))) return;
-    const r = await post("/api/app/upd_apply", { item }).catch((e2) => ({ ok: false, message: e2.message }));
-    toast(r.message || (r.ok ? t("开始") : t("失败")), !r.ok);
-    followUpd(); setTimeout(loadUpd, 500);
+    if (btn) btn.disabled = true;
+    try {
+      const r = await post("/api/app/upd_apply", { item }).catch((e2) => ({ ok: false, message: e2.message }));
+      toast(r.message || (r.ok ? t("开始") : t("失败")), !r.ok);
+      followUpd(); updRev++; updLater(500);
+    } finally { if (btn && btn.isConnected) btn.disabled = false; }
   });
   // ── 通知（只有 cccodroid：GatewayService 订阅事件流发通知）──
+  let ntfPoll = 0;
+  const isTransientSetErr = (e) => /HTTP 50[234]|Failed to fetch|NetworkError|Load failed/i.test((e && e.message) || "");
   async function loadNotify() {
+    const visit = setVisit;
+    if (!setVisible("device", visit)) return;
     let st;
-    try { st = await api("/api/app/notify_status"); } catch { return; }
+    try {
+      st = await api("/api/app/notify_status");
+      if (!st?.ok && st?.message && st.state !== "unsupported") throw new Error(st.message);
+    } catch (e) {
+      if (!setVisible("device", visit)) return;
+      // 网关刚起 / 断网：以前直接隐藏整块，和「这个版本没有这项」分不出来（稳定性报告 FIND-032）
+      $("ntf-err").textContent = t("读取失败") + (e && e.message ? "：" + e.message : "");
+      $("ntf-err-block").classList.remove("hidden");
+      if (isTransientSetErr(e)) { clearTimeout(ntfPoll); ntfPoll = setTimeout(() => { if (setVisible("device", visit)) loadNotify(); }, 2000); }
+      return;
+    }
+    if (!setVisible("device", visit)) return;
+    clearTimeout(ntfPoll);
+    $("ntf-err-block").classList.add("hidden");
+    $("ntf-field").classList.toggle("hidden", !st.ok);
     if (!st.ok) return;                              // 开发端 / 旧版：没有这项
     $("ntf-field").classList.remove("hidden");
     $("ntf-done").checked = !!st.done;
@@ -340,8 +538,14 @@
     $("ntf-actions").classList.toggle("hidden", !off);
   }
   for (const k of ["done", "ask"])
-    $("ntf-" + k).addEventListener("change", (e) => post("/api/app/notify_set", { [k]: e.target.checked }).then(loadNotify).catch(() => {}));
-  $("ntf-sys").addEventListener("click", () => post("/api/app/notify_settings").catch(() => {}));
+    // 没存上：说出来，并按网关的真实状态把开关拨回去（#177-7）
+    $("ntf-" + k).addEventListener("change", (e) => post("/api/app/notify_set", { [k]: e.target.checked })
+      .then((j) => { if (j && j.ok === false) throw new Error(j.message || t("保存失败")); })
+      .then(loadNotify, (err) => { toast(t("保存失败：{msg}", { msg: err.message || "" }), true); loadNotify(); }));
+  $("ntf-sys").addEventListener("click", () => appPost("/api/app/notify_settings"));
+  $("ntf-retry").addEventListener("click", () => loadNotify());
+  // 去系统设置里改完通知权限再回来，设置页不会重新打开：状态要自己重拉一次，不然一直显示改之前的（稳定性报告 FIND-031）
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && setOpen) loadNotify(); });
 
   // ── 设备工具（只有 cccodroid：DeviceTools.java + A11y.java，经 device-mcp.mjs 给 Claude）──
   const devName = (n) => ({
@@ -378,43 +582,95 @@
   }
   // 网关转发失败也回 200（{ ok:false, message }，没有工具清单）：不能拿它去重画，否则清单清空、无障碍状态乱报（审查 D-R01）
   // 没存上：重读一遍，开关回到真实状态（审查 D-05）；连重读也失败（网关断了）就退回上次画过的那份，别把没存上的值留在开关上（审查 #52 D-05）
-  let lastDev = null;
-  const devBack = () => loadDev().then((ok) => { if (!ok && lastDev) devRender(lastDev); });
-  const devSet = (body) => post("/api/app/dev_set", body)
-    .then((st) => { if (!st || st.ok === false || !Array.isArray(st.tools)) { toast((st && st.message) || t("保存失败"), true); return devBack(); } lastDev = st; devRender(st);
+  let lastDev = null, devPoll = 0;
+  const devBack = (visit) => {
+    if (!setVisible("device", visit)) return;
+    return loadDev().then((ok) => { if (setVisible("device", visit) && !ok && lastDev) devRender(lastDev); });
+  };
+  function devSet(body) {
+    const visit = setVisit;
+    const ok = latest("dev");
+    return post("/api/app/dev_set", body).then((st) => {
+      if (!st || st.ok === false || !Array.isArray(st.tools)) {
+        if (!ok()) return;
+        toast((st && st.message) || t("保存失败"), true);
+        return devBack(visit);
+      }
+      if (!ok() || !setVisible("device", visit)) return;
+      lastDev = st; devRender(st);
       // 打开设备工具、切读屏模式都要在原生对话框里点头（DeviceTools.set）：提示一下，点完把状态拉回来
       if (st.message && (body.a11y || body.on === true)) {
         toast(st.message);
         const was = JSON.stringify([st.on, st.a11y?.mode]);
-        const iv = setInterval(() => loadDev().then(() => { if (JSON.stringify([lastDev?.on, lastDev?.a11y?.mode]) !== was) clearInterval(iv); }), 1500);
-        setTimeout(() => clearInterval(iv), 60000);
+        const until = Date.now() + 60000;
+        const tick = async () => {
+          if (!setVisible("device", visit)) return;
+          await loadDev();
+          if (setVisible("device", visit) && Date.now() < until && JSON.stringify([lastDev?.on, lastDev?.a11y?.mode]) === was) devPoll = setTimeout(tick, 1500);
+        };
+        clearTimeout(devPoll); devPoll = setTimeout(tick, 1500);
       }
     })
-    .catch((e2) => { toast(e2.message, true); devBack(); });
+    .catch((e2) => { if (!ok()) return; toast(e2.message, true); devBack(visit); });
+  }
   async function loadDev() {
+    const visit = setVisit;
+    if (!setVisible("device", visit)) return false;
+    const ok = latest("dev");
     let st;
-    try { st = await api("/api/app/dev_status"); } catch { return false; }
+    try {
+      st = await api("/api/app/dev_status");
+      if (!st?.ok && st?.message && st.state !== "unsupported") throw new Error(st.message);
+    } catch (e) {
+      if (!ok() || !setVisible("device", visit)) return false;
+      // 同通知：首读失败要说出原因、给重试，不能和「这个版本没有设备工具」一样整块隐藏（FIND-032）
+      $("dev-err").textContent = t("读取失败") + (e && e.message ? "：" + e.message : "");
+      $("dev-err-block").classList.remove("hidden");
+      if (isTransientSetErr(e)) { clearTimeout(devPoll); devPoll = setTimeout(() => { if (setVisible("device", visit)) loadDev(); }, 2000); }
+      return false;
+    }
+    if (!ok() || !setVisible("device", visit)) return false;
+    $("dev-err-block").classList.add("hidden");
+    $("dev-field").classList.toggle("hidden", !st.ok);
     if (!st.ok) return false;
     lastDev = st;
     devRender(st);
     return true;
   }
-  $("dev-on").addEventListener("change", (e) => devSet({ on: e.target.checked }));
-  $("dev-a11y").addEventListener("change", (e) => devSet({ a11y: e.target.value }));
+  function deviceConsentTicket(event, operation, argument) {
+    if (!(event.isTrusted || selectionChangesFromUser.has(event)) || !setVisible("device")) return {};
+    const pageTicket = window.CCApp?.deviceConsentTicket?.(operation, argument);
+    return pageTicket ? { pageTicket } : {};
+  }
+  $("dev-on").addEventListener("change", (e) => {
+    const on = e.target.checked;
+    devSet({ on, ...(on && deviceConsentTicket(e, "dev_set", "1:")) });
+  });
+  $("dev-a11y").addEventListener("change", (e) => {
+    const a11y = e.target.value;
+    devSet({ a11y, ...(a11y !== "off" && deviceConsentTicket(e, "dev_set", "0:" + a11y)) });
+  });
   $("dev-idle").addEventListener("change", (e) => devSet({ idle: Number(e.target.value) || 10 }));
-  $("dev-a11y-sys").addEventListener("click", () => post("/api/app/a11y_settings").catch(() => {}));
+  $("dev-a11y-sys").addEventListener("click", () => appPost("/api/app/a11y_settings"));
+  $("dev-retry").addEventListener("click", () => loadDev());
 
-  // 打开更新页时自动查一次：正在查、正在下/装，或 20 秒内刚查过就只刷新显示
+  // 打开更新页时自动查一次：正在查 / 下 / 装时补挂轮询窗口；否则若本进程尚未查过或距上次超过 10 分钟就触发检查（手动按钮无节流）
   async function updOnOpen() {
-    await loadUpd();
-    const busy = (lastUpd.items || []).some((it) => ["downloading", "installing", "verifying"].includes(it.state));
-    if (lastUpd.checking || busy || Date.now() - (lastUpd.lastCheck || 0) < 20000) return;
+    const visit = setVisit, st = await loadUpd();
+    if (!st || !setVisible("update", visit)) return;
+    const busy = (st.items || []).some((it) => ["downloading", "installing", "verifying"].includes(it.state));
+    if (st.checking || busy) { followUpd(); updLater(1000, visit); return; }
+    if (Date.now() < updFollowUntil || (st.checkedOnce !== false && Date.now() - (st.lastCheck || 0) < 10 * 60_000)) return;
+    followUpd();
     await post("/api/app/upd_check").catch(() => {});
-    followUpd(); setTimeout(loadUpd, 300);
+    updRev++; updLater(300, visit);
   }
   $("upd-check").addEventListener("click", async () => {
-    await post("/api/app/upd_check").catch((e2) => toast(e2.message, true));
-    followUpd(); setTimeout(loadUpd, 300);
+    // 200 + {ok:false} 也是失败，以前只接网络错误，按钮像没反应（195-M.8）
+    let r = null;
+    try { r = await post("/api/app/upd_check"); } catch (e2) { return toast(e2.message, true); }
+    if (r && r.ok === false) toast(r.message || t("检查更新失败"), true);
+    followUpd(); updRev++; updLater(300);
   });
   $("upd-flavor").addEventListener("change", async (e) => {
     const v = e.target.value;
@@ -425,30 +681,84 @@
     const r = await post("/api/app/upd_set", { flavor: v }).catch((e2) => ({ ok: false, message: e2.message }));
     if (r.refused) alert(r.message);
     else if (r.ok === false) toast(r.message, true);
-    followUpd(); loadUpd();
+    followUpd(); loadUpd(true);
   });
   // 存不上（网关回 ok:false 或断了）：开关先退回上次读到的值，再重读（审查 #52 D-05）
-  const updBack = (msg) => { toast(msg || t("保存失败"), true); if (lastUpd && lastUpd.items) { $("upd-auto").checked = !!lastUpd.auto; $("upd-channel").value = lastUpd.channel === "pinned" ? "pinned" : lastUpd.channel || "stable"; } loadUpd(); };
+  const updBack = (msg) => {
+    toast(msg || t("保存失败"), true);
+    if (lastUpd && lastUpd.items) {
+      $("upd-auto").checked = !!lastUpd.auto;
+      if ($("upd-ghproxy")) $("upd-ghproxy").checked = lastUpd.ghProxy !== undefined ? !!lastUpd.ghProxy : !!(state.settings && state.settings.ghProxy);
+      $("upd-channel").value = lastUpd.channel === "pinned" ? "pinned" : lastUpd.channel || "stable";
+    }
+    loadUpd(true);
+  };
   $("upd-auto").addEventListener("change", (e) => post("/api/app/upd_set", { auto: e.target.checked })
-    .then((r) => (r && r.ok === false ? updBack(r.message) : loadUpd())).catch((e2) => updBack(e2.message)));
+    .then((r) => (r && r.ok === false ? updBack(r.message) : loadUpd(true))).catch((e2) => updBack(e2.message)));
+  $("upd-notices")?.addEventListener("change", async (e) => {
+    const want = e.target.checked;
+    try {
+      const r = await post("/api/settings", { remoteNotices: want });
+      if (!r || r.ok === false) throw new Error((r && (r.error || r.message)) || t("保存失败"));
+      if (state.settings) state.settings.remoteNotices = want;
+    } catch (e2) {
+      e.target.checked = !want;
+      toast(e2.message || t("保存失败"), true);
+    }
+  });
+  $("upd-ghproxy")?.addEventListener("change", async (e) => {
+    const want = e.target.checked;
+    try {
+      const r = await post("/api/settings", { ghProxy: want });
+      if (!r || r.ok === false) throw new Error((r && (r.error || r.message)) || t("保存失败"));
+      if (state.settings) state.settings.ghProxy = want;
+      if (lastUpd && lastUpd.items) loadUpd(true);
+    } catch (e2) {
+      e.target.checked = !want;
+      toast(e2.message || t("保存失败"), true);
+    }
+  });
   $("upd-channel").addEventListener("change", (e) => {
     // 固定版本要先挑一版：开选单，下拉框先退回原样，挑完 loadUpd 会刷新成「固定 x.y.z」
     if (e.target.value === "pinned") { e.target.value = (lastUpd && lastUpd.channel) || "stable"; openClaudeVersions(); return; }
-    followUpd(); post("/api/app/upd_set", { channel: e.target.value }).then((r) => (r && r.ok === false ? updBack(r.message) : loadUpd())).catch((e2) => updBack(e2.message));
+    followUpd(); post("/api/app/upd_set", { channel: e.target.value }).then((r) => (r && r.ok === false ? updBack(r.message) : loadUpd(true))).catch((e2) => updBack(e2.message));
   });
   $("priv-ka").addEventListener("change", async (e) => {
-    const on = e.target.checked;
+    const ck = e.target, on = ck.checked;
     if (on && !confirm(t("开启后台保活增强？\n\n会改几项系统设置：幽灵进程上限（影响所有应用）、本应用的电池白名单与后台运行限制。关掉开关会恢复前两项。"))) {
-      e.target.checked = false; return;
+      ck.checked = false; return;
     }
-    const out = $("priv-ka-result");
-    out.className = "prov-state"; out.textContent = on ? t("正在应用…") : t("正在恢复…");
-    const r = await post("/api/priv/keepalive", { enable: on }).catch((e2) => ({ ok: false, message: e2.message }));
-    out.className = "prov-state " + (r.ok ? "ok" : "err");
-    out.textContent = r.ok
-            ? (on ? t("✓ 已应用") + (r.phantom ? t("（幽灵进程上限 {n}）", { n: r.phantom }) : "") : t("✓ 已恢复"))
-      : "✗ " + (r.message || t("失败"));
-    loadPriv();
+    ck.disabled = true;
+    try {
+      const out = $("priv-ka-result");
+      out.className = "prov-state"; out.textContent = on ? t("正在应用…") : t("正在恢复…");
+      const r = await post("/api/priv/keepalive", { enable: on, ...(on && deviceConsentTicket(e, "keepalive", "1")) }).catch((e2) => ({ ok: false, message: e2.message }));
+      out.className = "prov-state " + (r.ok ? "ok" : "err");
+      out.textContent = r.ok
+              ? (on ? t("✓ 已应用") + (r.phantom ? t("（幽灵进程上限 {n}）", { n: r.phantom }) : "") : t("✓ 已恢复"))
+        : "✗ " + (r.message || t("失败"));
+      await loadPriv();
+      // 关的时候有几步没恢复成：开关留在开着，再点一次关就是重试（GHSA-7wwv）
+      if (!on && !r.ok) $("priv-ka").checked = true;
+    } finally {
+      if (ck.isConnected) ck.disabled = false;
+    }
+  });
+
+  // 特权命令免确认：打开时由应用弹原生的免责说明（这里不另问一遍），点了「打开」才生效
+  $("priv-na").addEventListener("change", async (e) => {
+    const ck = e.target, on = ck.checked, out = $("priv-na-result");
+    ck.disabled = true;
+    try {
+      out.className = "prov-state"; out.textContent = on ? t("请在弹出的说明里确认…") : t("正在关闭…");
+      const minutes = +$("priv-na-hours").value || 1440;
+      const r = await post("/api/priv/noask", { enable: on, minutes, ...(on && deviceConsentTicket(e, "noask", String(minutes))) }).catch((e2) => ({ ok: false, message: e2.message }));
+      out.className = "prov-state " + (r.ok ? (on ? "warn" : "ok") : "err");
+      out.textContent = r.ok ? (on ? t("已打开：特权命令不再逐条确认") : t("✓ 已关闭，恢复逐条确认")) : "✗ " + (r.message || t("失败"));
+      await loadPriv();
+    } finally {
+      if (ck.isConnected) ck.disabled = false;
+    }
   });
 
   // ── 内存管家（cc-mem）──
@@ -460,17 +770,23 @@
   function memOut(cls, text) { const o = $("mem-result"); o.className = "prov-state " + cls; o.textContent = text; }
   const GB = (b) => (b / 1073741824).toFixed(1) + "G";
   let memSeq = 0;
-  async function saveMem(patch) {
+  function saveMem(patch) {
     const n = ++memSeq;
-    // 只送改了的那一项（网关按字段合并）：带上整份旧快照的话，先关开关、紧接着存白名单，后一个请求会把开关又开回去（审查 S2-04）
-    let r;
-    try { r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ memGuard: patch }) }); }
-    catch (e) { if (n !== memSeq) e.stale = true; throw e; }
-    // 连着存了两次、回执倒着到：只认最后一次的，旧的那份别把界面退回去（审查 #52 S2-04）
-    if (n !== memSeq) return r;
-    if (r && r.settings) state.settings.memGuard = r.settings.memGuard;
-    fillMem();
-    return r;
+    // 串入 saveQ：既防与 saveSettings 并发互盖，也防 refreshSettings 看到 savePending>0 却拿到已兑现 saveQ 形成微任务请求风暴
+    saveGen++; savePending++;
+    const run = async () => {
+      let r;
+      try { r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ memGuard: patch }) }); }
+      catch (e) { if (n !== memSeq) e.stale = true; throw e; }
+      // 连着存了两次、回执倒着到：只认最后一次的，旧的那份别把界面退回去（审查 #52 S2-04）
+      if (n !== memSeq) return r;
+      if (r && r.settings) state.settings.memGuard = r.settings.memGuard;
+      fillMem();
+      return r;
+    };
+    const p = saveQ.then(run, run);
+    saveQ = p.catch(() => {}).finally(() => { savePending--; });
+    return p;
   }
   $("mem-on").addEventListener("change", async (e) => {
     const on = e.target.checked;
@@ -507,9 +823,13 @@
       memOut("", t("正在清理…"));
       const r = await api("/api/mem/clear", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch((e2) => ({ ok: false, message: e2.message }));
       if (!r.ok) return memOut("err", "✗ " + (r.message || t("失败")));
-      memOut("ok", r.stopped.length
+      // 没停下的单独说（#107 09-003）：以前全算停了
+      const failed = r.failed || [];
+      const msg = r.stopped.length
         ? t("✓ 停了 {n} 个，可用内存 {a} → {b}", { n: r.stopped.length, a: GB(r.availableBefore), b: GB(r.availableAfter) })
-        : t("没有可停的后台应用"));
+        : failed.length ? "" : t("没有可停的后台应用");
+      const bad = failed.length ? t("{n} 个没停下：{list}", { n: failed.length, list: failed.slice(0, 8).join("、") + (failed.length > 8 ? " …" : "") }) : "";
+      memOut(failed.length ? "err" : "ok", [msg, bad].filter(Boolean).join("；"));
     }
   });
 
@@ -603,7 +923,10 @@
     if (!d.native) h += `<div class="tiny">${esc(t("这个版本没有原生层，只记 CPU 时间（电量、亮屏、前台时长要 cccodroid）。"))}</div>`;
     box.innerHTML = h;
     const b = d.battery;
+    // currentUa 按微安上报（Android BATTERY_PROPERTY_CURRENT_NOW 的口径）：一律 /1000 成 mA。
+    // 以前只在 >20 mA 时才除，低电流设备会把 5000 µA 显示成 5000 mA（195-O.8）
+    const ma = Number.isFinite(b && b.currentUa) && b.currentUa ? Math.abs(b.currentUa) / 1000 : null;
     $("en-bat").textContent = b ? [t("电池 {p}", { p: Math.round(b.level) + "%" }), b.charging ? t("充电中") : t("放电中"),
-      Number.isFinite(b.currentUa) && b.currentUa ? Math.round(Math.abs(b.currentUa) / (Math.abs(b.currentUa) > 20000 ? 1000 : 1)) + " mA" : ""].filter(Boolean).join(" · ") : "";
+      ma == null ? "" : (ma >= 10 ? Math.round(ma) : ma.toFixed(1)) + " mA"].filter(Boolean).join(" · ") : "";
     enCaption();
   }

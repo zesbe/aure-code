@@ -1,4 +1,4 @@
-  // ── 使用统计：网关按 UTC 小时记，这里按本地时区汇总成日 / 周 / 月；月报画在 canvas 上，看到的就是导出的 ──
+  // ── 使用统计：网关按 UTC 刻钟记，旧记录按小时；这里按本地时区汇总成日 / 周 / 月 ──
   const us = { raw: null, days: new Map(), month: null, busy: false };
   const usDayKey = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
   const usMonthKey = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
@@ -14,10 +14,12 @@
   }
   function usBuild() {
     us.days = new Map();
-    for (const [k, b] of Object.entries(us.raw.hours || {})) {
-      const d = new Date(+k * 3600e3), key = usDayKey(d);
-      if (!us.days.has(key)) us.days.set(key, usEmpty());
-      usMerge(us.days.get(key), b, d.getHours());
+    for (const [buckets, ms] of [[us.raw.hours, 3600e3], [us.raw.quarters, 900e3]]) {
+      for (const [k, b] of Object.entries(buckets || {})) {
+        const d = new Date(+k * ms), key = usDayKey(d);
+        if (!us.days.has(key)) us.days.set(key, usEmpty());
+        usMerge(us.days.get(key), b, d.getHours());
+      }
     }
   }
   /** [a, b) 两个本地日期之间的合计 */
@@ -35,7 +37,10 @@
   /** 一个月的全部数字：月报和下面的按钮都用它 */
   function usMonthStats(y, m) {
     const a = usMonth0(y, m), b = usMonth0(y, m + 1), today = usDay0(new Date());
-    const tot = usSum(a, b), prev = usSum(usMonth0(y, m - 1), a);
+    // 这个月还没过完：和上月同样天数比，不拿一两天去比整月（#178-9）
+    const partial = b > today && a <= today, p0 = usMonth0(y, m - 1);
+    const pEnd = partial ? new Date(Math.min(a.getTime(), usAddDays(p0, Math.round((today - a) / 86400e3) + 1).getTime())) : a;
+    const tot = usSum(a, b), prev = usSum(p0, pEnd);
     const cal = [];
     let streak = 0, best = 0, active = 0, top = null;
     for (const d = new Date(a); d < b; d.setDate(d.getDate() + 1)) {
@@ -46,7 +51,7 @@
     const peak = tot.hr.reduce((bi, v, i, arr) => (v > arr[bi] ? i : bi), 0);
     const models = Object.entries(tot.md).sort((p, q) => q[1] - p[1]);
     const days = Math.round((b - a) / 86400e3);
-    return { y, m, tot, prev, cal, active, best, top, peak, models, days };
+    return { y, m, tot, prev, partial, cal, active, best, top, peak, models, days };
   }
 
   // 月报的配色跟着当前外观走（原生 / 求索 × 深 / 浅）：取 style.css 的变量，透明度另算
@@ -111,7 +116,7 @@
     text(t("次对话"), P + nw + 20, y - 12, font(600, 44), FG);
     const dp = st.prev.m ? Math.round(((st.tot.m - st.prev.m) / st.prev.m) * 100) : null;
     y += 62;
-    text(dp == null ? t("和 Claude 一起度过的这个月") : t("比上月 {p}", { p: (dp >= 0 ? "+" : "") + dp + "%" }), P, y, font(500, 32), dp == null ? FG2 : dp >= 0 ? K.UP : K.DOWN);
+    text(dp == null ? t("本月使用概览") : (st.partial ? t("比上月同期 {p}", { p: (dp >= 0 ? "+" : "") + dp + "%" }) : t("比上月 {p}", { p: (dp >= 0 ? "+" : "") + dp + "%" })), P, y, font(500, 32), dp == null ? FG2 : dp >= 0 ? K.UP : K.DOWN);
     // 六格数字
     y += 50;
     const tiles = [
@@ -178,11 +183,24 @@
     text("cccodroid.net", W - P, y + 56, font(600, 24), FG2, "right");
   }
 
-  // 换外观时重画月报（theme.js 只改 html 的 data-theme / data-skin，不发事件）
-  new MutationObserver(() => { if (us.raw && $("us-card")) usRender(); })
+  // 换外观时重画月报（theme.js 只改 html 的 data-theme / data-skin 和 <style id="user-accent"> 的内容，不发事件）
+  const usReportOpen = () => pageVisible("usage") && !$("us-field").classList.contains("hidden");
+  const usRepaint = () => { if (us.raw && usReportOpen()) usRender(); };
+  new MutationObserver(usRepaint)
     .observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-skin"] });
+  // 强调色只换那段 style 的文字、不碰 html 属性，得单独盯着（195-L.10）：第一次创建、之后每次改色都要重画
+  let usAccStyle = null;
+  const usWatchAccent = () => {
+    const el = document.getElementById("user-accent");
+    if (el === usAccStyle) return;
+    usAccStyle = el;
+    if (el) new MutationObserver(usRepaint).observe(el, { childList: true, characterData: true, subtree: true });
+  };
+  new MutationObserver(usWatchAccent).observe(document.head, { childList: true });
+  usWatchAccent();
 
   function usRender() {
+    if (!usReportOpen()) return;
     // 还没读回来：月份标签说明在等/失败了，翻月和保存分享先灰掉，别看着能点、点了没反应（审查 F-009）
     const idle = !us.raw;
     for (const b of [$("us-prev"), $("us-next"), ...$("us-actions").querySelectorAll("button")]) b.disabled = idle;
@@ -219,18 +237,21 @@
   const usDash = { view: "chart", quota: null, energy: null };
   const MODEL_COLORS = ["#c96442", "#2f6aa8", "#d6a84a"];      // 按出现顺序固定分配；第 4 个起并进「其他」
   function usPaint() {
+    if (!pageVisible("usage")) return;
     const now = new Date(), d0 = usDay0(now), m0 = usMonth0(now.getFullYear(), now.getMonth());
     const today = us.raw ? usSum(d0, usAddDays(d0, 1)) : usEmpty(), month = us.raw ? usSum(m0, usAddDays(d0, 1)) : usEmpty();
     // 数字一排：额度（官方账户才有）、今天、本月、缓存命中
     const q = usDash.quota, kpi = [];
     if (q) {
-      const pct = Math.round(Math.max(0, Math.min(100, q.used)));
+      // 网关给的已经是百分数，超额度时会大于 100：数字如实显示，只把条子画满（197-5.7）
+      const pct = Math.round(Math.max(0, +q.used || 0)), barPct = Math.min(100, pct);
       const left = q.resetsAt ? q.resetsAt * 1000 - Date.now() : 0, gone = 1 - Math.max(0, Math.min(1, left / (7 * 86400e3)));
-      const pace = !q.resetsAt ? "" : pct <= gone * 100 + 5 ? t("按现在的速度够用") : t("照这个速度会提前用完");
+      // 重置时间已经过了、额度还没刷新：别拿旧数算「够用」，说清楚等下一轮（195-O.6）
+      const pace = !q.resetsAt ? "" : left <= 0 ? t("已过重置时间，下一轮对话后刷新") : pct <= gone * 100 + 5 ? t("按现在的速度够用") : t("照这个速度会提前用完");
       const at = q.resetsAt ? new Date(q.resetsAt * 1000) : null;
       const reset = at ? t("{time} 重置", { time: at.toLocaleDateString(I18N.lang, { weekday: "short" }) + " " + at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : "";
       kpi.push(`<div class="tile big${pct >= 90 ? " hot" : pct >= 70 ? " warm" : ""}"><span class="k">${esc(t("本周额度 · 官方账户"))}</span><span class="n num">${pct}%</span>
-        <div class="bar-mini"><i style="width:${pct}%"></i></div><span class="k">${esc([reset, pace].filter(Boolean).join(" · "))}</span></div>`);
+        <div class="bar-mini"><i style="width:${barPct}%"></i></div><span class="k">${esc([reset, pace].filter(Boolean).join(" · "))}</span></div>`);
     }
     // 没读成过：说读取失败、给重试，别把 0 当成真数字（审查 F-006）
     if (!us.raw && us.err) kpi.push(`<div class="tile big"><span class="k">${esc(t("用量读取失败：{msg}", { msg: us.err }))}</span><button class="btn sm ghost" id="us-retry">${esc(t("重试"))}</button></div>`);
@@ -275,7 +296,7 @@
     // 最费的对话：本月按 token 排前 5
     const titleOf = (id) => ((state.sessions || []).find((x) => x.id === id) || {}).title;
     const top = Object.entries(month.st).sort((a, b) => b[1] - a[1]).slice(0, 5);
-    $("us-top").innerHTML = top.length ? top.map(([id, v], i) => `<div class="row" data-sid="${esc(id)}"><span class="rank num">${i + 1}</span><span class="grow t1">${esc(titleOf(id) || t("（已删除的会话）"))}</span><span class="num muted">${usTok(v)}</span></div>`).join("")
+    $("us-top").innerHTML = top.length ? top.map(([id, v], i) => `<div class="row" data-sid="${esc(id)}"><span class="rank num">${i + 1}</span><span class="grow t1">${esc(titleOf(id) || t("（较早或已删除的会话）"))}</span><span class="num muted">${usTok(v)}</span></div>`).join("")
       : `<div class="row"><span class="tiny">${esc(us.raw && !us.raw.imported ? t("正在从历史会话补算…") : t("这个月还没有记录"))}</span></div>`;
     // 耗电：今天
     const e = usDash.energy, b = e && e.bars && e.bars[e.bars.length - 1];
@@ -296,13 +317,20 @@
       if (!hit) return tip.classList.remove("show");
       const br = box.getBoundingClientRect(), r = hit.getBoundingClientRect();
       tip.textContent = hit.dataset.tip; tip.classList.add("show");
-      tip.style.left = Math.max(40, Math.min(br.width - 40, r.left + r.width / 2 - br.left)) + "px"; tip.style.top = (r.top - br.top - 6) + "px";
+      // 夹取按提示实际宽度算：写死 40px 时，长提示在左右边缘会露出图表外。
+      // 先把提示自身宽度压进图表，免得比图表还宽时怎么摆都会溢出
+      tip.style.maxWidth = Math.max(0, br.width - 8) + "px";
+      const half = Math.min(tip.offsetWidth / 2, Math.max(0, br.width / 2 - 4));
+      tip.style.left = Math.max(half + 4, Math.min(br.width - half - 4, r.left + r.width / 2 - br.left)) + "px"; tip.style.top = (r.top - br.top - 6) + "px";
     };
     box.addEventListener("click", show); box.addEventListener("pointermove", show);
     box.addEventListener("pointerleave", () => box.querySelector(".tip")?.classList.remove("show"));
   }
   $("us-top").addEventListener("click", (e) => { const r = e.target.closest("[data-sid]"); if (r) openSession(r.dataset.sid); });
-  $("en-more").addEventListener("click", () => { $("en-field").classList.toggle("hidden"); if (!$("en-field").classList.contains("hidden")) $("en-field").scrollIntoView({ behavior: "smooth", block: "start" }); });
+  $("en-more").addEventListener("click", () => {
+    $("en-field").classList.toggle("hidden");
+    if (enDetailsOpen()) { loadEnergy(false); $("en-field").scrollIntoView({ behavior: "smooth", block: "start" }); }
+  });
   $("us-report-btn").addEventListener("click", () => { $("us-field").classList.toggle("hidden"); if (!$("us-field").classList.contains("hidden")) { usRender(); $("us-field").scrollIntoView({ behavior: "smooth", block: "start" }); } });
   $("us-csv").addEventListener("click", async () => {
     if (!us.raw) return;
@@ -314,34 +342,72 @@
       if (canSaveAs()) saveAs(r.file, "text/csv"); else toast(t("已保存：{name}", { name: r.file }));
     } catch (e) { toast(e.message, true); }
   });
-  async function loadUsage() {
-    try {
-      us.raw = await api("/api/usage"); us.err = "";
-      if (/^✗/.test($("us-result").textContent)) $("us-result").textContent = "";   // 恢复了：旧的失败提示别留着
-      if (!us.month) { const n = new Date(); us.month = [n.getFullYear(), n.getMonth()]; }
-      usBuild(); usPaint();
-      if (!$("us-field").classList.contains("hidden")) usRender();
-      // 第一次打开：把装这个版本之前的历史会话补算进来
-      if (!us.raw.imported && !us.raw.importing && !us.busy) usImport(true);
-    } catch (e) { us.err = e.message || "?"; $("us-result").textContent = "✗ " + e.message; usPaint(); if (!$("us-field").classList.contains("hidden")) usRender(); }
+  function resumeUsage() {
+    if (!pageVisible("usage")) return;
+    if (us.importResult) { $("us-result").textContent = us.importResult; us.importResult = ""; }
+    usRebase();
+    loadUsage();
+  }
+  // 定时刷新、手动重试和写后重读共用同一条读取链；收包后才排下一拍。
+  let usageRevision = 0;
+  function loadUsage(poll = false, changed = false) {
+    if (changed) usageRevision++;
+    const visit = pageVisit, rev = usageRevision, live = () => pageVisible("usage", visit) && rev === usageRevision;
+    return viewRead("usage", visit + ":" + rev, live, async () => {
+      clearTimeout(us.poll);
+      const refresh = () => { usBuild(); usPaint(); usRender(); };
+      try {
+        if (poll && us.busy) return;
+        const r = await api("/api/usage?detail=quarter");
+        if (!live()) return;
+        // 15 分钟桶也要比较，小时桶不变不代表本地日界线附近的数没变。
+        const sig = (x) => JSON.stringify([x.hours, x.quarters, x.imported, x.importing, x.off, x.since]);
+        if (!usDayMoved() && poll && !us.err && us.raw && sig(r) === sig(us.raw)) return;
+        us.raw = r; us.err = "";
+        if (/^✗/.test($("us-result").textContent)) $("us-result").textContent = "";
+        if (!us.month) { const n = new Date(); us.month = [n.getFullYear(), n.getMonth()]; }
+        refresh();
+        if (!poll && !r.imported && !r.importing && !us.busy) usImport(true);
+      } catch (e) {
+        if (!live()) return;
+        if (!poll || !us.raw) { us.err = e.message || "?"; $("us-result").textContent = "✗ " + e.message; usPaint(); usRender(); }
+        else if (usDayMoved()) refresh();
+      } finally {
+        if (live() && us.raw) us.poll = setTimeout(() => { if (live()) loadUsage(true); }, 20000);
+      }
+    });
   }
   // 开着用量页时跟着刷新：token 现在是边跑边记的（gw/usage.mjs usageMeter），不用等这一轮结束、也不用退出重进。数没变就不重画
-  setInterval(async () => {
-    if (curPage !== "usage" || document.hidden || us.busy || !us.raw) return;
-    let r; try { r = await api("/api/usage"); } catch { return; }
-    if (curPage !== "usage" || JSON.stringify(r.hours) === JSON.stringify(us.raw.hours)) return;
-    us.raw = r; usBuild(); usPaint();
-    if (!$("us-field").classList.contains("hidden")) usRender();
-  }, 20000);
+  // 本地日期 / 时区变了（跨午夜、换时区、夏令时）：日、周、月的分组全得按新的算（195-O.5–O.7、197-5.12）
+  const usTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } };
+  let usSeen = usDayKey(new Date()) + "|" + usTz();
+  function usDayMoved() {
+    const s = usDayKey(new Date()) + "|" + usTz();
+    if (s === usSeen) return false;
+    usSeen = s;
+    return true;
+  }
+  // 回来可能跨了午夜或换了时区，先按新的本地时间分组，不等请求回来；切后台时清掉轮询定时器
+  function usRebase() {
+    if (document.hidden) { clearTimeout(us.poll); us.poll = 0; return; }
+    if (pageVisible("usage") && us.raw && usDayMoved()) { usBuild(); usPaint(); usRepaint(); }
+  }
+  document.addEventListener("visibilitychange", usRebase);
   async function usImport(auto) {
+    if (us.busy) return;
     us.busy = true;
     $("us-result").textContent = t("正在从历史会话补算…");
+    let result, changed = false;
     try {
       const r = await post("/api/usage/import", {});
-      $("us-result").textContent = t("补算完成：{f} 个会话记录、{n} 条消息。", { f: r.files, n: usNum(r.prompts) });
-      us.busy = false;
-      if (!auto || r.prompts) loadUsage();
-    } catch (e) { us.busy = false; $("us-result").textContent = "✗ " + e.message; }
+      result = r.aborted ? t("补算期间使用统计被清空了，这次补算的结果已丢弃。")
+        : t("补算完成：{f} 个会话记录、{n} 条消息。", { f: r.files, n: usNum(r.prompts) });
+      changed = !auto || !!r.prompts;
+    } catch (e) { result = "✗ " + e.message; }
+    us.busy = false;
+    if (pageVisible("usage")) $("us-result").textContent = result;
+    else us.importResult = result;
+    if (changed) loadUsage(false, true);
   }
   $("us-year").addEventListener("click", (e) => {
     const b = e.target.closest(".us-mb");
@@ -352,8 +418,13 @@
   // 用量还没读回来时月份还没定：翻月先等一等，不然 null[0] 报脚本错误（审查 F-009）
   $("us-prev").addEventListener("click", () => { if (!us.month || !us.raw) return; const d = usMonth0(us.month[0], us.month[1] - 1); us.month = [d.getFullYear(), d.getMonth()]; usRender(); });
   $("us-next").addEventListener("click", () => { if (!us.month || !us.raw) return; const d = usMonth0(us.month[0], us.month[1] + 1); us.month = [d.getFullYear(), d.getMonth()]; usRender(); });
+  // 没存上：开关弹回原样（以前停在点过的位置，看着像生效了）；存的过程中先禁用，免得连点叠请求
   $("us-off").addEventListener("change", async (e) => {
-    try { await post("/api/usage/set", { off: !e.target.checked }); loadUsage(); } catch (err) { toast(err.message, true); }
+    const box = e.target, want = box.checked;
+    box.disabled = true;
+    try { await post("/api/usage/set", { off: !want }); loadUsage(false, true); }
+    catch (err) { box.checked = !want; toast(err.message, true); }
+    finally { box.disabled = !us.raw; }
   });
   // 月报图片：先交给网关落成文件，再走「保存到」/ 系统分享；都没有就让浏览器自己下载
   async function usCardFile() {
@@ -390,29 +461,41 @@
         if (confirm(t("按现存的会话记录重新补算 {d} 之前的统计？删掉的会话补不回来，那部分会变少。", { d: new Date(us.raw.since).toLocaleDateString(I18N.lang) }))) usImport(false);
       } else if (act === "clear-month") {
         if (!confirm(t("清除 {m} 的统计？", { m: usMonthName(y, m) }))) return;
-        await post("/api/usage/clear", { from: usMonth0(y, m).getTime(), to: usMonth0(y, m + 1).getTime() });
-        loadUsage();
+        const clearFrom = usMonth0(y, m).getTime();
+        const clearTo = usMonth0(y, m + 1).getTime();
+        await post("/api/usage/clear", { from: clearFrom, to: clearTo });
+        loadUsage(false, true);
       } else if (act === "clear-all") {
         if (!confirm(t("清空全部使用统计？之后从现在重新开始记。"))) return;
         await post("/api/usage/clear", { all: true });
-        loadUsage();
+        loadUsage(false, true);
       }
     } catch (err) { toast(err.message, true); }
   });
 
-  async function loadEnergy() {
-    api("/api/energy?view=day").then((d) => { usDash.energy = d; usPaint(); }).catch(() => {});
-    // 快速切 小时 / 日 / 周：慢的那次迟到不许盖掉现在这一档（数据形状也不一样，会报类型错误）（审查 F-005）
+  const enDetailsOpen = () => pageVisible("usage") && !$("en-field").classList.contains("hidden");
+  async function loadEnergy(summary = true) {
+    const visit = pageVisit, live = () => pageVisible("usage", visit);
+    if (!live()) return;
+    const dayUrl = "/api/energy?view=day";
+    const day = summary ? sameGet(dayUrl) : null;
+    day?.then((d) => { if (live()) { usDash.energy = d; usPaint(); } }).catch(() => {});
+    if (!enDetailsOpen()) return;
+    // 快速切小时 / 日 / 周或离页后，旧回包不能写进新视图。
     const ok = latest("energy"), v = en.view;
-    try { const d = await api("/api/energy?view=" + v); if (!ok() || en.view !== v) return; d.view = v; en.data = d; en.sel = -1; enRender(); if (d.sys) enSys(d.sys); }
-    catch (e) { if (ok()) $("en-cap").textContent = "✗ " + e.message; }
+    const current = () => live() && enDetailsOpen() && ok() && en.view === v;
+    try {
+      const d = await (v === "day" && day ? day : sameGet("/api/energy?view=" + v));
+      if (!current()) return;
+      en.data = { ...d, view: v }; en.sel = -1; enRender(); if (d.sys) enSys(d.sys);
+    } catch (e) { if (current()) $("en-cap").textContent = "✗ " + e.message; }
   }
   $("en-seg").addEventListener("click", (e) => {
     const v = e.target.dataset && e.target.dataset.v;
     if (!v || v === en.view) return;
     en.view = v;
     $("en-seg").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.v === v));
-    loadEnergy();
+    loadEnergy(false);
   });
   // 点柱子看那一格的明细，再点一下（或点同一格）回到合计
   $("en-charts").addEventListener("click", (e) => {
@@ -435,7 +518,7 @@
     $("en-sys").innerHTML = `<div class="tiny">${esc(t("正在向系统查询…"))}</div>`;
     const r = await post("/api/energy/system", {}).catch((e) => ({ ok: false, message: e.message }));
     if (r.ok) enSys(r.sys);
-    else $("en-sys").innerHTML = `<div class="prov-state err">${esc(t("查不到：{msg}（要先在上面开好 Shizuku）", { msg: r.message || t("失败") }))}</div>`;
+    else $("en-sys").innerHTML = `<div class="prov-state err">${esc(t("查不到：{msg}（要先到 设置 → 设备与权限 开好 Shizuku）", { msg: r.message || t("失败") }))}</div>`;
   });
 
   // ── 自定义接口卡（任何讲 Anthropic Messages 协议的端点）──
@@ -450,8 +533,9 @@
       </select>
       <input id="cc-model" placeholder="${t("默认模型名（必填，claude 不认识第三方模型）")}" value="${esc(v.defaultModel || "")}">
       <input id="cc-fast" placeholder="${t("快模型名（选填，子代理用；留空同上）")}" value="${esc(v.fastModel || "")}">
-      <input id="cc-models" placeholder="${t("模型清单地址（选填，OpenAI 形状的 /models）")}" value="${esc(v.modelsUrl || "")}">
-      <input id="cc-ctx" inputmode="numeric" placeholder="${t("上下文窗口（选填，token 数，如 1048576；不填按 200k 算）")}" value="${v.contextWindow ? esc(String(v.contextWindow)) : ""}">
+      <input id="cc-models" placeholder="${t("模型清单地址（选填；不填会按接口地址自动查找 /models）")}" value="${esc(v.modelsUrl || "")}">
+      <input id="cc-ctx" inputmode="numeric" placeholder="${t("上下文窗口（选填，token 数，1k=1024；不填按 200k 算）")}" value="${v.contextWindow ? esc(String(v.contextWindow)) : ""}">
+      <textarea id="cc-more" rows="3" placeholder="${t("更多模型（选填，每行一个；名字后面可空一格写窗口，如 gpt-6.1-sol 1m）")}">${esc((v.extraModels || []).map((m) => m.id + (m.contextWindow ? " " + m.contextWindow : "")).join("\n"))}</textarea>
       <input id="pc-key" type="password" autocomplete="off"
         placeholder="${p && p.hasKey ? t("已保存（…{tail}），留空则不改", { tail: esc(p.keyTail) }) : t("粘贴 API Key")}">
       <label class="tiny" style="display:flex;gap:6px;align-items:flex-start"><input id="cc-inline" type="checkbox" style="width:auto;margin:2px 0 0"${v.inlineImages ? " checked" : ""}>
@@ -459,22 +543,66 @@
       <div class="row-actions">
         <button class="btn sm" data-act="save">${p ? t("保存") : t("添加")}</button>
         ${p ? `<button class="btn sm ghost" data-act="test">${t("测试")}</button>
+               ${p.hasKey ? `<button class="btn sm ghost danger" data-act="clear">${t("清除 Key")}</button>` : ""}
                <button class="btn sm ghost danger" data-act="del">${t("删除")}</button>${useBtn(p)}` : ""}
       </div>
+${p && p.plainHttp ? `<div class="tiny warn">${esc(t("这个地址是明文 http，密钥和对话内容会不加密地发到对方机器上；能用 https 就换成 https。"))}</div>` : ""}
       <div class="prov-state" id="pc-result"></div>
             <div class="tiny">${t("要求对端讲 <b>Anthropic Messages</b> 协议（各家文档里写“Claude Code 接入”的那个地址）。")}
         ${t("地址末尾不要带 <code>/v1</code>，claude 会自己补 <code>/v1/messages</code>。")}
-        <br>${t("建议到厂商控制台设个单日消费上限和余额提醒；怀疑 Key 泄漏了，就在那里作废、换个新的。")}</div>`;
+        <br>${t("建议在服务商后台设置额度上限；若怀疑泄漏请及时轮换 Key。")}</div>
+      <details class="cc-tpl"><summary>${t("示例模板（请替换为实际服务地址）")}</summary>
+        <pre style="white-space:pre-wrap;word-break:break-all;margin:6px 0;font-size:12px;line-height:1.5">Base URL: https://api.example.com/anthropic
+Auth: Authorization: Bearer
+Default model: your-model-id
+Fast model: your-fast-model-id (optional)
+Models URL: https://api.example.com/v1/models (optional)
+Extra models (one per line):
+your-model-id 200k
+your-cheap-model 128k
+Context window: 200k (optional; only if the provider doesn't report one)</pre>
+        <div class="tiny">${t("第三方调用由你自行配置，对方可见 Key、代码与对话，请仅使用可信服务。")}</div>
+      </details>`;
     box.onclick = async (e) => {
-      const act = e.target.dataset && e.target.dataset.act;
-      if (!act) return;
-      if (act === "use") return useProvider(p);
-      if (act === "test") return testAndShow(p.id);
+      const btn = e.target.closest && e.target.closest("button[data-act]");
+      const act = btn ? btn.dataset.act : (e.target.dataset && e.target.dataset.act);
+      if (!act || box._busy || (btn && btn.disabled)) return;
+      const runLocked = async (fn) => {
+        box._busy = true;
+        if (btn) btn.disabled = true;
+        try { return await fn(); }
+        finally { box._busy = false; if (btn && btn.isConnected) btn.disabled = false; }
+      };
+      if (act === "use") return runLocked(() => useProvider(p));
+      if (act === "test") return runLocked(() => testAndShow(p.id));
+      // 这张卡属于哪一家、还是不是刚才那一份 DOM：await 回来的旧回执只许动仍在原卡上的视图（BUG-UIFS-004）
+      const cardId = p ? p.id : "__new__";
+      const keyEl = $("pc-key"), labelEl = $("cc-label");
+      const live = () => state.provView === cardId && $("cc-label") === labelEl && $("pc-key") === keyEl;
+      if (act === "clear") {
+        if (!confirm(t("清除 {name} 的 Key？", { name: p.label }))) return;
+        return runLocked(async () => {
+          // 留空保存会继续用旧 Key，以前只能把整个接口删掉（195-E.9）；后端支持 clearKey
+          let r;
+          try { r = await post("/api/providers/save", { id: p.id, clearKey: true }); } catch (e2) { return toast(e2.message, true); }
+          if (r && r.ok === false) return toast(t("清除失败：{msg}", { msg: r.message || "?" }), true);
+          if (!live()) return toast(t("已清除"));
+          return reloadProv(t("已清除"));
+        });
+      }
       if (act === "del") {
         if (!confirm(t("删除接口「{name}」？", { name: p.label }))) return;
-        try { await post("/api/providers/delete", { id: p.id }); } catch (e2) { return toast(e2.message, true); }
-        state.provView = state.providerActive === p.id ? null : state.providerActive;
-        return reloadProv(t("已删除"));
+        return runLocked(async () => {
+          let r;
+          try { r = await post("/api/providers/delete", { id: p.id }); } catch (e2) { return toast(e2.message, true); }
+          if (r && r.ok === false) return toast(t("删除失败：{msg}", { msg: r.message || "?" }), true);
+          const wasActive = state.providerActive === p.id;
+          state.provView = wasActive ? null : state.providerActive;
+          await reloadProv(t("已删除"));
+          // 删的就是正在用的接口：reloadProv 里 provView 已经清空，型号 / 思考强度下拉会停在已删清单上；
+          // 这里强制按新接口重拉一次，免得再保存时把旧型号写成新接口的型号（195-E.3）
+          if (wasActive) await loadModels(true);
+        });
       }
       const body = {
         id: p ? p.id : "", label: $("cc-label").value.trim(), baseUrl: $("cc-base").value.trim(),
@@ -482,14 +610,35 @@
         modelsUrl: $("cc-models").value.trim(), apiKey: $("pc-key").value.trim(), inlineImages: $("cc-inline").checked,
       };
       if (!body.defaultModel) return toast(t("默认模型名必填"), true);
-      // 上下文窗口：k / m 按千 / 百万；清单不报窗口时默认/快模型按它算（#67）
+      // 上下文窗口：k / m 按二进制（1k=1024、1m=1048576），与型号面板的显示口径一致（#222）；清单不报窗口时默认/快模型按它算（#67）
       const cw = $("cc-ctx").value.trim().replace(/[,_]/g, "").replace(/^0+(?:\.0+)?$/, ""), cm = /^(\d+(?:\.\d+)?)\s*([km]?)$/i.exec(cw);
-      body.contextWindow = cw ? (cm ? Math.round(Number(cm[1]) * ({ k: 1e3, m: 1e6 }[cm[2].toLowerCase()] || 1)) : -1) : 0;
+      body.contextWindow = cw ? (cm ? Math.round(Number(cm[1]) * ({ k: 1024, m: 1048576 }[cm[2].toLowerCase()] || 1)) : -1) : 0;
       if (cw && !(body.contextWindow >= 1024 && body.contextWindow <= 16777216)) return toast(t("上下文窗口填 1024 到 16777216 之间的整数，也可以写 256k、1m"), true);
-      let r;
-      try { r = await post("/api/providers/save", body); } catch (e2) { return toast(e2.message, true); }
-      state.provView = r.id;
-      await reloadProv(p ? t("已保存") : t("已添加"), true);
+      // 更多模型：每行「模型名」或「模型名 窗口」；第三方端口清单拉不到、或清单里没有的型号从这里加
+      body.extraModels = [];
+      const lines = $("cc-more").value.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i].trim();
+        if (!ln) continue;
+        const lm = /^(\S+)(?:\s+(\d+(?:\.\d+)?)\s*([km]?))?$/i.exec(ln.replace(/[,_](?=\d)/g, ""));
+        if (!lm) return toast(t("更多模型第 {n} 行看不懂：写成「模型名」或「模型名 窗口」，窗口如 256k、1m", { n: i + 1 }), true);
+        const w = lm[2] ? Math.round(Number(lm[2]) * ({ k: 1024, m: 1048576 }[lm[3].toLowerCase()] || 1)) : 0;
+        if (lm[2] && !(w >= 1024 && w <= 16777216)) return toast(t("上下文窗口填 1024 到 16777216 之间的整数，也可以写 256k、1m"), true);
+        if (!body.extraModels.some((m) => m.id === lm[1])) body.extraModels.push({ id: lm[1], contextWindow: w });
+      }
+      return runLocked(async () => {
+        let r;
+        try { r = await post("/api/providers/save", body); } catch (e2) { return toast(e2.message, true); }
+        // 换了主机又没给新 Key：网关把旧 Key 清掉了，得说清楚、让用户重新填（0.6.9 审计 P1-2）
+        const done = p ? t("已保存") : t("已添加");
+        // 远程明文 http：只警告不拦，保存回执带 warning 就跟在「已保存」后面说（199-9-02）
+        const msg = r.keyCleared ? t("换了主机，旧 Key 已清掉，请重新填") : r.warning ? done + " · " + r.warning : done;
+        // 卡已切走：迟到的回执只报保存结果，别把视图切回来重画当前卡（BUG-UIFS-004）
+        if (!live()) return toast(msg);
+        if (keyEl.value.trim() !== body.apiKey) return toast(msg);   // 同卡提交后又敲了新 Key：留着，别重画掉
+        state.provView = r.id;
+        await reloadProv(msg, true);
+      });
     };
   }
 

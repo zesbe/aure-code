@@ -17,8 +17,10 @@
   });
 
   async function loadProviders() {
+    const ok = latest("providers");
     try {
       const r = await api("/api/providers");
+      if (!ok()) return;
       state.providers = r.providers || [];
       state.providerActive = r.active;
       if (!state.provView || (state.provView !== "__new__" && !state.providers.some((p) => p.id === state.provView))) {
@@ -40,9 +42,11 @@
       const cur = state.providers.find((p) => p.id === r.active) || {};
       $("provider-info").textContent = t("当前在用：{name}", { name: pLabel(cur) || r.active });
       $("provider-info").title = cur.baseUrl || "";
-      renderProvCard();
+      if (setVisible("provider")) renderProvCard();
     } catch (e) {
+      if (!ok()) return;
       $("provider-info").textContent = t("读取接口清单失败：{msg}", { msg: e.message });
+      if (typeof provCatRetry === "function" && /HTTP 50[234]|Failed to fetch|NetworkError|Load failed/i.test((e && e.message) || "")) provCatRetry();
     }
   }
 
@@ -107,9 +111,11 @@
   // ── 端侧小模型卡：llama.cpp 装没装、有没有 GPU、模型目录里有哪些、聊天 / 自定义模式、服务状态 ──
   async function renderLocalCard(box, p) {
     box.innerHTML = `<div class="sub">${esc(pLabel(p))}</div><div class="tiny">${t("读取中…")}</div>`;
+    const mine = box.firstChild, visit = setVisit, live = () => setVisible("provider", visit) && mine === box.firstChild && state.provView === p.id;
+    if (!live()) return;
     let j;
-    try { j = await api("/api/local"); } catch (e) { box.innerHTML += `<div class="prov-state err">${esc(e.message)}</div>`; return; }
-    if (state.provView !== p.id) return;
+    try { j = await api("/api/local"); } catch (e) { if (live()) box.innerHTML += `<div class="prov-state err">${esc(e.message)}</div>`; return; }
+    if (!live()) return;
     const gb = (n) => (n / 1073741824).toFixed(1) + " GB";
     const ok = (b) => b ? "✓" : "✗";
     const sv = j.server || {}, cu = j.custom || {};
@@ -126,7 +132,7 @@
         <div>· ${t("内存 {total}，可用 {avail}；上下文 {ctx} token，{n} 线程", { total: gb(j.memTotal), avail: gb(j.memAvail), ctx: (Number(j.ctx) || 0).toLocaleString(), n: Number(j.threads) || 0 })}</div>
       </div>
       <div class="tiny" style="margin:8px 0 4px">${t("模型（{dir}）", { dir: esc(j.dirs[0] || "") })}</div>
-      ${j.models.length ? `<div class="local-models">${j.models.map((m) => `<div class="tiny">· <code>${esc(m.id)}</code> ${gb(m.size)}</div>`).join("")}</div>`
+      ${j.models.length ? `<div class="local-models">${j.models.map((m) => `<div class="tiny">· <code>${esc(m.id)}</code> ${gb(m.size)} <button class="btn sm ghost lm-del" data-del="${esc(m.id)}">${t("删除")}</button></div>`).join("")}</div>`
         : `<div class="tiny dim">${t("还没有模型。到「扩展」页 llama-cpp 组件下的「下载模型」一键下载，或把 .gguf 文件放进上面的目录。")}</div>`}
       <div class="tiny" style="margin:10px 0 4px">${t("模式")}</div>
       <div class="local-mode">
@@ -136,7 +142,7 @@
         ${cu.have && !cu.ok ? `<div class="tiny err">${t("配置文件有误，已按聊天模式跑：{msg}", { msg: esc(cu.err) })}</div>` : ""}
       </div>
       <div class="local-custom tiny dim">
-        ${t("手机算力有限，小模型干不了活，所以只内置聊天。想自己折腾的话，可以写 {file} 开一个自定义模式（指定工具、系统提示、llama-server 参数）。最省事的办法：切到云端模型，把下面这句发给它：", { file: "<code>" + esc(cu.path || "~/.cccodroid/local-mode.json") + "</code>" })}
+        ${t("端侧默认仅开启纯聊天。如需自定义工具与参数，可编辑 {file}，或切到云端模型发送以下指令自动生成：", { file: "<code>" + esc(cu.path || "~/.cccodroid/local-mode.json") + "</code>" })}
         <div class="local-copy"><code>${esc(cmdText)}</code><button class="btn sm ghost" data-act="copy">${t("复制")}</button></div>
       </div>
       <div class="prov-state">${esc(svText)}${sv.loadMs ? ` · ${t("加载用了 {s} 秒", { s: (sv.loadMs / 1000).toFixed(1) })}` : ""}</div>
@@ -146,6 +152,16 @@
         ${j.bin && j.models.length ? useBtn(p) : ""}
       </div>`;
     box.onclick = async (e) => {
+      // 手动放进目录 / 直链下好的模型也要能在应用里删（0.6.9 审计 195-F.4）
+      const del = e.target.closest ? e.target.closest("[data-del]") : null;
+      if (del) {
+        const id = del.dataset.del;
+        if (!confirm(t("删掉模型「{id}」？文件会从模型目录里删除。", { id }))) return;
+        const j = await post("/api/local/model", { op: "remove", id }).catch((e2) => ({ ok: false, message: e2.message }));
+        if (j && j.ok === false) return toast(t("删除失败：{msg}", { msg: j.message || "?" }), true);
+        toast(t("已删除模型「{id}」", { id }));
+        return renderLocalCard(box, p);
+      }
       const act = e.target.dataset && e.target.dataset.act;
       if (act === "use") return useProvider(p);
       if (act === "refresh") return renderLocalCard(box, p);
@@ -153,7 +169,9 @@
       if (act === "copy") { copyText(cmdText); return toast(t("已复制")); }
     };
     box.querySelectorAll('input[name="lm"]').forEach((r) => r.addEventListener("change", async () => {
-      await post("/api/local", { mode: r.value }).catch((e2) => toast(e2.message, true));
+      // 失败只报错，单选按网关的真实状态重画；不能接着说「已切换」（#177-8）
+      const j = await post("/api/local", { mode: r.value }).catch((e2) => ({ ok: false, message: e2.message }));
+      if (j && j.ok === false) { toast(j.message || t("保存失败"), true); return renderLocalCard(box, p); }
       toast(t("已切换（下一条消息生效）"));
     }));
   }
@@ -168,7 +186,9 @@
     let st;
     // 查询期间换了卡：迟到的失败别去碰已经不在的节点（审查 D-06）。换走又换回同一家时卡片是重画过的，
     // 只比接口 id 会让旧回执盖到新卡上：认这一次画出来的节点（审查 #52 D-06）
-    const mine = box.querySelector("#login-state"), live = () => mine.isConnected && state.provView === p.id;
+    const mine = box.querySelector("#login-state"), visit = setVisit;
+    const live = () => setVisible("provider", visit) && mine.isConnected && state.provView === p.id;
+    if (!live()) return;
     try { st = await api("/api/login/status"); } catch (e) { if (live()) mine.textContent = t("查询失败：{msg}", { msg: e.message }); return; }
     if (!live()) return;
     paintLoginState(st, p);
@@ -176,14 +196,17 @@
   }
   function paintLoginState(st, p) {
     const el = $("login-state"); if (!el) return;
+    // 这次没问出来、沿用上次的结果：标明是旧的，带上原因（DeepSeek 复核 #3）
+    const staleNote = st.stale ? `<br><span class="tiny">${esc(t("（缓存状态，本次刷新失败：{msg}）", { msg: st.error || "" }))}</span>` : "";
     if (st.loggedIn) {
       el.className = "prov-state ok";
             el.innerHTML = (st.email ? t("✓ 已登录：<b>{email}</b>", { email: esc(st.email) }) : t("✓ 已登录")) +
         (st.plan ? ` · ${esc(st.plan)}` : "") + (st.org ? `<br><span class="tiny">${esc(st.org)}</span>` : "") +
-        quotaHtml(st.limits);
+        quotaHtml(st.limits) + staleNote;
     } else {
       el.className = "prov-state warn";
-      el.textContent = st.pending ? t("等待浏览器里完成授权…") : t("未登录");
+      el.textContent = st.pending ? t("等待浏览器里完成授权…") : st.unknown ? t("查询失败：{msg}", { msg: st.error || "" }) : t("未登录");
+      if (staleNote && !st.pending) el.innerHTML += staleNote;
     }
     $("login-actions").innerHTML = (st.pending
       ? `<button class="btn sm ghost" data-act="cancel">${t("取消登录")}</button>`
@@ -195,10 +218,24 @@
       const act = e.target.dataset && e.target.dataset.act;
       if (act === "login") startLogin(p, "claudeai");
       else if (act === "login-console") startLogin(p, "console");
-      else if (act === "cancel") post("/api/login/cancel").then(() => renderProvCard());
+      else if (act === "cancel") {
+        const mine = $("login-state");
+        stopLoginWatch();
+        post("/api/login/cancel")
+          .then(() => { if (state.provView === p.id && (!mine || mine === $("login-state"))) renderProvCard(); })
+          .catch((err) => { if (state.provView === p.id && (!mine || mine === $("login-state"))) toast((err && err.message) || "?", true); });
+      }
       else if (act === "logout") logout(p);
       else if (act === "use") useProvider(p);
     };
+  }
+  /** 额度窗口列表：5 小时、每周，再加分模型的周窗口（只在它成了最紧的那个窗口时报过，见 gw/stream.mjs noteRateLimit） */
+  function quotaWins(l) {
+    const mw = (l && l.modelWeek) || {}, now = Date.now() / 1000;
+    const ws = [["5h", t("5 小时"), l && l.fiveHour], ["wk", t("每周"), l && l.sevenDay]];
+    for (const [k, name] of [["opus", "Opus"], ["sonnet", "Sonnet"]])
+      if (mw[k] && (!mw[k].resetsAt || mw[k].resetsAt > now)) ws.push(["wk-" + k, t("每周 · {model}", { model: name }), mw[k]]);
+    return ws.filter((x) => x[2]);
   }
   /** 订阅额度：claude 每轮回报一次，网关记下最近一次（不另外查接口） */
   function quotaHtml(l) {
@@ -211,36 +248,47 @@
     };
     const row = (label, w) => {
       if (!w) return "";
-      const pct = Math.max(0, Math.min(100, w.used));
+      // 网关给的已经是百分数，超额度时大于 100：数字如实显示，只把条子画满（197-5.7）
+      const pct = Math.round(Math.max(0, +w.used || 0)), bar = Math.min(100, pct);
       const cls = pct >= 90 ? " hot" : pct >= 70 ? " warm" : "";
       return `<div class="quota-row"><span class="quota-l">${label}</span>
-        <span class="quota-bar"><i class="${cls.trim()}" style="width:${pct}%"></i></span>
-        <span class="quota-v">${Math.round(pct)}%</span>
+        <span class="quota-bar"><i class="${cls.trim()}" style="width:${bar}%"></i></span>
+        <span class="quota-v">${pct}%</span>
         <span class="tiny">${w.resetsAt ? t("{time} 重置", { time: esc(when(w.resetsAt)) }) : ""}</span></div>`;
     };
     const ago = Math.max(0, Math.round((Date.now() - l.at) / 60000));
-    return `<div class="quota">${row(t("5 小时"), l.fiveHour)}${row(t("每周"), l.sevenDay)}
+    return `<div class="quota">${quotaWins(l).map(([, label, w]) => row(label, w)).join("")}
       <div class="tiny">${ago < 1 ? t("额度刚刚更新") : t("额度更新于 {n} 分钟前（每轮对话后刷新）", { n: ago })}</div></div>`;
   }
   /** 用量页的额度面板：只有用 Claude 账户登录时才显示，大数字 + 进度条 + 重置时间 */
   async function loadQuota() {
+    const page = pageVisit, cat = setVisit;
+    const live = () => pageVisible("usage", page) || setVisible("usage", cat) || setVisible("provider", cat);
+    if (!live()) return;
     let st = null;
-    try { st = await api("/api/login/status"); } catch {}
+    try { st = await sameGet("/api/login/status"); } catch {}
+    if (!live()) return;
     const box = $("quota-field"), l = st && st.loggedIn !== false && st.limits;
     box.classList.toggle("hidden", !(st && st.loggedIn));
-    if (!l) { $("quota-tiles").innerHTML = ""; $("quota-note").textContent = t("额度：发一条消息后显示（5 小时 / 每周）"); return; }
+    if (!l) {
+      $("quota-tiles").innerHTML = ""; $("quota-note").textContent = t("额度：发一条消息后显示（5 小时 / 每周）");
+      // 退出 / 换了个还没额度数据的账户：用量看板和设置摘要里的周额度也得撤掉，别挂着上一个账户的数（#144-2）
+      if (usDash.quota) { usDash.quota = null; usPaint(); paintSetUsage(); }
+      return;
+    }
     const tile = (label, w) => {
       if (!w) return "";
-      const pct = Math.max(0, Math.min(100, w.used));
+      // 超额度时数字如实显示（可能大于 100），条子只画满（197-5.7）
+      const pct = Math.round(Math.max(0, +w.used || 0)), bar = Math.min(100, pct);
       const cls = pct >= 90 ? "hot" : pct >= 70 ? "warm" : "";
       const at = w.resetsAt ? new Date(w.resetsAt * 1000) : null;
       const reset = at ? t("{time} 重置", { time: esc(at.toDateString() === new Date().toDateString()
         ? at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
         : at.toLocaleDateString([], { month: "numeric", day: "numeric" }) + " " + at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })) }) : "";
-      return `<div class="q-tile ${cls}"><span class="q-l">${label}</span><b>${Math.round(pct)}<small>%</small></b>
-        <span class="quota-bar"><i class="${cls}" style="width:${pct}%"></i></span><span class="q-r">${reset}</span></div>`;
+      return `<div class="q-tile ${cls}"><span class="q-l">${label}</span><b>${pct}<small>%</small></b>
+        <span class="quota-bar"><i class="${cls}" style="width:${bar}%"></i></span><span class="q-r">${reset}</span></div>`;
     };
-    $("quota-tiles").innerHTML = tile(t("5 小时"), l.fiveHour) + tile(t("每周"), l.sevenDay);
+    $("quota-tiles").innerHTML = quotaWins(l).map(([, label, w]) => tile(label, w)).join("");
     const lq = $("login-state") && $("login-state").querySelector(".quota");   // 设置里登录卡片上的那两条
     if (lq) lq.outerHTML = quotaHtml(l);
     usDash.quota = l.sevenDay || null; usPaint(); paintSetUsage();
@@ -254,8 +302,8 @@
     clearTimeout(quotaT);
     quotaT = setTimeout(() => {
       if (document.hidden) return;
-      const usageOpen = curPage === "usage" && !$("pages").classList.contains("hidden");
-      if (setOpen || usageOpen) loadQuota().catch(() => {});
+      const usageOpen = pageVisible("usage");
+      if (usageOpen || setVisible("provider") || setVisible("usage")) loadQuota().catch(() => {});
       if (usageOpen) loadAcctCard(false).catch(() => {}); else qbLoad(false).catch(() => {});   // 顶栏细条、速览卡
     }, 800);
   }
@@ -268,47 +316,92 @@
     a.href = url; a.target = "_blank"; a.rel = "noopener";
     document.body.appendChild(a); a.click(); a.remove();
   }
+  // 这次登录流程里已经交给浏览器的授权地址：轮询拿到同一个地址别再重复开一次
+  let loginUrlOpened = "";
+  /** 登录流程的说明块：拿到地址就显示「已打开 / 点这里打开」，还在等就说会补开；
+   *  终端登录入口任何分支都给（浏览器跳不回来 / 在别的设备上授权）（0.6.9 审计 195-G.4） */
+  function paintLoginFlow(url, method) {
+    const f = $("login-flow");
+    if (!f) return;
+    f.innerHTML = (url
+      ? `<div class="tiny">${t("已在浏览器打开授权页。授权后浏览器会跳回本机，登录自动完成。")}
+        ${t("没自动打开？")}<a href="${esc(webUrl(url))}" target="_blank" rel="noopener">${t("点这里打开")}</a></div>`
+      : `<div class="tiny">${t("登录还在进行，拿到授权地址后会自动打开。")}</div>`) +
+      `<div class="prov-manual">
+        <div class="tiny">${t("也可在内置终端直接运行登录命令：")}</div>
+        <button class="btn sm" id="btn-login-term">${t("在终端里登录")}</button>
+      </div>`;
+    $("btn-login-term").onclick = async () => {
+      await post("/api/login/cancel").catch(() => {});
+      stopLoginWatch();
+      closeSettings();       // 终端窗格在设置模态下面，不关设置就点不着（审查 P2-6）
+      openLoginTerm(method === "console" ? "console" : "claudeai");
+    };
+  }
   async function startLogin(p, method) {
     const mine = $("login-state"), live = () => mine.isConnected && state.provView === p.id;   // 同 renderLoginCard（审查 #52 D-06）
     mine.className = "prov-state";
     mine.textContent = t("正在启动登录…");
     let r;
     try { r = await post("/api/login/start", { method }); } catch (e) { return toast(e.message, true); }
-    if (!r.ok) { if (live()) mine.textContent = "✗ " + (r.message || t("启动失败")); return; }
-    if (!live()) { openExternal(r.url); return watchLogin(p); }
-    openExternal(r.url);
-        $("login-flow").innerHTML = `<div class="tiny">${t("已在浏览器打开授权页。授权后浏览器会跳回本机，登录自动完成。")}
-        ${t("没自动打开？")}<a href="${esc(webUrl(r.url))}" target="_blank" rel="noopener">${t("点这里打开")}</a></div>
-      <div class="prov-manual">
-        <div class="tiny">${t("浏览器没跳回来（或在别的设备上授权）？在终端里登录：授权码由你直接贴给 claude，本应用不经手。")}</div>
-        <button class="btn sm" id="btn-login-term">${t("在终端里登录")}</button>
-      </div>`;
-    $("btn-login-term").onclick = async () => {
-      await post("/api/login/cancel").catch(() => {});
-      clearInterval(state.loginTimer);
-      closeSettings();       // 终端窗格在设置模态下面，不关设置就点不着（审查 P2-6）
-      openLoginTerm(method === "console" ? "console" : "claudeai");
-    };
-    watchLogin(p);
+    if (!r.ok) {
+      // 起不来 / 拿不到地址：给原因，也给终端登录入口，别让用户只剩重试（0.6.9 审计 195-G.4）
+      if (live()) { mine.textContent = "✗ " + (r.message || t("启动失败")); paintLoginFlow("", method); }
+      return;
+    }
+    // 20 秒没拿到地址时后端回 pending（不是失败）：界面继续轮询，晚到的地址补开（0.6.9 审计 195-G.4）
+    if (r.url) { loginUrlOpened = r.url; openExternal(r.url); }
+    if (live()) paintLoginFlow(r.url || "", method);
+    watchLogin(p, method);
   }
-  function watchLogin(p) {
-    clearInterval(state.loginTimer);
-    state.loginTimer = setInterval(async () => {
+  let loginWatchGen = 0;
+  function stopLoginWatch() {
+    loginWatchGen++;
+    clearTimeout(state.loginTimer);
+    state.loginTimer = null;
+  }
+  function watchLogin(p, method) {
+    stopLoginWatch();
+    const gen = loginWatchGen;
+    const step = async () => {
+      if (gen !== loginWatchGen || !setOpen || setCatOpen !== "provider") { if (gen === loginWatchGen) stopLoginWatch(); return; }
+      if (document.hidden) { state.loginTimer = setTimeout(step, 2000); return; }
       let st;
-      try { st = await api("/api/login/status"); } catch { return; }
-      if (st.pending) { if (state.provView === p.id) paintLoginState(st, p); return; }
-      clearInterval(state.loginTimer);
+      try { st = await api("/api/login/status"); } catch { if (gen === loginWatchGen) state.loginTimer = setTimeout(step, 2000); return; }
+      if (gen !== loginWatchGen) return;
+      if (st.pending) {
+        // 20 秒后才拿到的授权地址：轮询里补开，只开一次（0.6.9 审计 195-G.4）
+        if (st.url && st.url !== loginUrlOpened) {
+          loginUrlOpened = st.url;
+          openExternal(st.url);
+          if (state.provView === p.id) paintLoginFlow(st.url, method);
+        }
+        if (state.provView === p.id) paintLoginState(st, p);
+        state.loginTimer = setTimeout(step, 2000);
+        return;
+      }
+      stopLoginWatch();
       if (st.loggedIn) toast((st.email ? t("✓ 已登录：{email}", { email: st.email }) : t("✓ 已登录")) + (p.active ? "" : t("，点「使用这个接口」切过去")));
       else if (st.last && !st.last.ok) toast(t("登录没有完成"), true);
       if (state.provView === p.id) renderProvCard();
       refreshStatus();
-    }, 2000);
+    };
+    state.loginTimer = setTimeout(step, 2000);
   }
   async function logout(p) {
+    if (logout._busy) return;
     if (!confirm(t("退出这台设备上的 Claude 账户登录？"))) return;
-    const r = await post("/api/login/logout").catch((e) => ({ ok: false, output: e.message }));
-    toast(r.ok ? t("已退出登录") : t("退出失败：{msg}", { msg: r.output || r.message || "" }), !r.ok);
-    renderProvCard();
+    logout._busy = true;
+    try {
+      const r = await post("/api/login/logout").catch((e) => ({ ok: false, output: e.message }));
+      toast(r.ok ? t("已退出登录") : t("退出失败：{msg}", { msg: r.output || r.message || "" }), !r.ok);
+      // 退出成功后顶栏 / 侧栏 / 用量页的账户与额度统一撤掉，不能留着上一个账户的数（195-O.9）
+      if (r.ok) {
+        refreshStatus(); qbLoad(); loadQuota().catch(() => {});
+        if (typeof acctLogged !== "undefined") { acctLogged = false; acctEmail = ""; acctWeek = null; acctEmailAt = 0; }
+      }
+      if (state.provView === p.id) renderProvCard();
+    } finally { logout._busy = false; }
   }
 
   // ── 密钥卡（Claude API Key 与第三方厂商）──
@@ -345,15 +438,19 @@
     }
     if (Array.isArray(b.plan)) {
       const W = { "5h": t("5 小时"), week: t("每周"), month: t("每月") };
+      const note = b.kind === "glm" ? t("Coding Plan 套餐额度（智谱没有公开的余额接口，按量计费的 Key 查不到）")
+        : b.kind === "minimax-plan" ? t("M Plan 订阅额度（只有 5 小时和每周两个窗口，没有月度额度）") : "";
       rows.push(b.plan.length
         ? `<div class="quota">${b.plan.map((x) => {
             const pct = Math.max(0, Math.min(100, x.pct)), cls = pct >= 90 ? "hot" : pct >= 70 ? "warm" : "";
             const reset = x.resetsAt ? new Date(x.resetsAt).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
-            return `<div class="quota-row"><span class="quota-l">${esc(W[x.window] || x.window)}</span>
-              <span class="quota-bar"><i class="${cls}" style="width:${pct}%"></i></span><span class="quota-v">${Math.round(pct)}%</span>
-              <span class="tiny">${reset ? t("{time} 重置", { time: esc(reset) }) : ""}</span></div>`;
-          }).join("")}<div class="tiny">${t("Coding Plan 套餐额度（智谱没有公开的余额接口，按量计费的 Key 查不到）")}</div></div>`
-        : `<div class="tiny">${t("这把 Key 没有 Coding Plan 套餐额度；智谱没有公开的按量余额接口，请到控制台查看")}</div>`);
+            // unlimited：平台说这个窗口没有限制（MiniMax 的 status 3），画条没意义
+            return `<div class="quota-row"><span class="quota-l">${esc(W[x.window] || x.window)}</span>` + (x.unlimited
+              ? `<span class="tiny">${t("不限")}</span>`
+              : `<span class="quota-bar"><i class="${cls}" style="width:${pct}%"></i></span><span class="quota-v">${Math.round(pct)}%</span>
+              <span class="tiny">${reset ? t("{time} 重置", { time: esc(reset) }) : ""}</span>`) + `</div>`;
+          }).join("")}${note ? `<div class="tiny">${note}</div>` : ""}</div>`
+        : `<div class="tiny">${b.kind === "glm" ? t("这把 Key 没有 Coding Plan 套餐额度；智谱没有公开的按量余额接口，请到控制台查看") : t("查不到这个接口的额度")}</div>`);
     }
     if (b.kind === "none" && !brief) rows.push(`<div class="tiny">${esc(p.id === "qwen"
       ? t("百炼的余额挂在阿里云主账号上，API Key 查不到，请到百炼控制台查看。下面是本机记录的 token 用量。")
@@ -393,7 +490,7 @@
     if (Array.isArray(b.plan) && b.plan.length) {
       const W = { "5h": t("5 小时"), week: t("每周"), month: t("每月") };
       const top = Math.max(...b.plan.map((x) => +x.pct || 0));
-      return { text: b.plan.map((x) => (W[x.window] || x.window) + " " + Math.round(x.pct) + "%").join(" · "), lvl: top >= 90 ? 2 : top >= 70 ? 1 : 0 };
+      return { text: b.plan.map((x) => (W[x.window] || x.window) + " " + (x.unlimited ? t("不限") : Math.round(x.pct) + "%")).join(" · "), lvl: top >= 90 ? 2 : top >= 70 ? 1 : 0 };
     }
     if (b.kind === "openrouter" && Number.isFinite(b.usage)) return { text: t("已用 {v}", { v: fmt(b.usage, "USD") }), lvl: 0 };
     if (b.balanceError) return { text: t("余额查询失败"), lvl: 0 };
@@ -403,12 +500,14 @@
   }
   // 设置里的密钥卡底部只留一行摘要，明细在用量页（「额度与消费」）
   async function loadBill(p, force) {
-    const el = $("pc-bill"); if (!el) return;
+    const el = $("pc-bill"), visit = setVisit;
+    const live = () => setVisible("provider", visit) && state.provView === p.id && el === $("pc-bill");
+    if (!el || !live()) return;
     if (!el.innerHTML) el.innerHTML = `<div class="tiny">${t("查询余额…")}</div>`;
     let b;
     try { b = await api(`/api/billing?id=${encodeURIComponent(p.id)}${force ? "&refresh=1" : ""}`); }
-    catch (e) { el.innerHTML = `<div class="tiny">${esc(t("查询失败：{msg}", { msg: e.message }))}</div>`; return; }
-    if (state.provView !== p.id || !$("pc-bill")) return;
+    catch (e) { if (live()) el.innerHTML = `<div class="tiny">${esc(t("查询失败：{msg}", { msg: e.message }))}</div>`; return; }
+    if (!live()) return;
     const br = billBrief(b);
     el.innerHTML = `<div class="bill-head"><span class="sub">${t("余额与消费")}</span>
       <button class="btn sm ghost" data-gopage="usage">${t("在用量页查看")}</button></div>
@@ -431,7 +530,7 @@
   }
   function loginBrief(l) {
     if (!l) return { text: "", lvl: 0 };
-    const ws = [[t("5 小时"), l.fiveHour], [t("每周"), l.sevenDay]].filter((x) => x[1]);
+    const ws = quotaWins(l).map(([, label, w]) => [label, w]);
     const top = Math.max(0, ...ws.map((x) => +x[1].used || 0));
     return { text: ws.map((x) => x[0] + " " + Math.round(x[1].used) + "%").join(" · "), lvl: top >= 90 ? 2 : top >= 70 ? 1 : 0 };
   }
@@ -445,7 +544,10 @@
     const pid = curProv() || s.provider, pb = pid !== s.provider ? provOf(pid) : null;
     const cur = pb ? { id: pid, name: provLabel(pid), login: pb.keyMode === "login" } : { id: s.provider, name: provName(s), login: s.keyMode === "login" };
     if (cur.login) {
-      const st = await api("/api/login/status").catch(() => null);
+      let st = null, failed = false;
+      try { st = await api("/api/login/status"); } catch { failed = true; }
+      // 查询失败（网络/网关忙）别把已经显示的已登录额度清掉；只有接口明确回“没登录”才撤（195-O.9）
+      if (failed && QB.cur && QB.cur.id === cur.id) return QB.cur;
       cur.limits = st && st.loggedIn ? st.limits || null : null;
     } else {
       cur.bill = await api(`/api/billing?id=${encodeURIComponent(cur.id)}${force ? "&refresh=1" : ""}`).catch(() => null);
@@ -493,8 +595,7 @@
     };
     if (cfg.quota && c.login && c.limits) {
       const l = c.limits;
-      if (l.fiveHour) win("5h:" + (l.fiveHour.resetsAt || 0), t("5 小时"), +l.fiveHour.used || 0, l.fiveHour.resetsAt * 1000);
-      if (l.sevenDay) win("wk:" + (l.sevenDay.resetsAt || 0), t("每周"), +l.sevenDay.used || 0, l.sevenDay.resetsAt * 1000);
+      for (const [k, label, w] of quotaWins(l)) win(k + ":" + (w.resetsAt || 0), label, +w.used || 0, w.resetsAt * 1000);
     }
     const b = c.bill;
     if (cfg.quota && b && Array.isArray(b.plan)) {
@@ -525,11 +626,11 @@
     el.className = "qcard";
     el.setAttribute("role", "dialog");
     el.setAttribute("aria-label", t("额度速览"));   // 不抢焦点的浮卡，不是模态，不加 aria-modal
-    OV.open(el, { anchor: ctxBar, place: qcPlace, keep: true, onClose: () => { if (qcEl === el) qcEl = null; } });
+    OV.open(el, { anchor: [ctxBar, $("sub-ctx")], place: qcPlace, keep: true, onClose: () => { if (qcEl === el) qcEl = null; } });
     el.addEventListener("click", (e) => {
       const a = e.target.closest("[data-qc]");
       if (!a) return;
-      if (a.dataset.qc === "refresh") { a.disabled = true; qbLoad(true); return; }
+      if (a.dataset.qc === "refresh") { a.disabled = true; qbLoad(true).finally(() => { if (a.isConnected) a.disabled = false; }); return; }
       qcClose(); closeSettings(); openPage("usage");
     });
     qcRender();
@@ -563,18 +664,22 @@
   const usOther = new Map();   // id → { login, limits } / { bill }
   const usBrief = (id) => { const x = usOther.get(id); if (!x) return ""; const br = x.login ? loginBrief(x.limits) : billBrief(x.bill); return br.text || (x.login ? t("发一条消息后显示") : "—"); };
   async function loadAcctCard(force) {
-    if (!$("us-acct")) return;
+    const visit = pageVisit;
+    if (!$("us-acct") || !pageVisible("usage", visit)) return;
+    const ok = latest("acct-card"), live = () => pageVisible("usage", visit) && ok();
     const cur = await qbLoad(force);
-    if (curPage !== "usage") return;
+    if (!live()) return;
     $("us-acct-name").textContent = cur ? cur.name : "";
     $("us-acct-cur").innerHTML = !cur ? "" : cur.login ? quotaHtml(cur.limits)
       : cur.bill ? billRows(cur.bill, { id: cur.id }) : `<div class="tiny">${t("查不到这个接口的额度")}</div>`;
     let list = [];
-    try { list = (await api("/api/providers")).providers || []; } catch {}
+    try { list = (await sameGet("/api/providers")).providers || []; } catch {}
+    if (!live()) return;
     // 官方账户先问清登没登录再决定列不列：先列「读取中…」再删掉，行数一变下面的卡片就往上跳（#38）
-    const lst = list.some((p) => !p.active && p.login) ? await api("/api/login/status").catch(() => null) : null;
-    if (curPage !== "usage") return;
-    const others = list.filter((p) => !p.active && !p.local && (p.login ? !!(lst && lst.loggedIn) : p.hasKey));
+    const lst = list.some((p) => p.login && p.id !== (cur ? cur.id : state.serverStatus?.provider)) ? await sameGet("/api/login/status").catch(() => null) : null;
+    if (!live()) return;
+    // 「其他」= 主卡那家以外的：主卡按会话那家算（可能不是全局），这里也按它排，别把会话那家列两遍、全局那家漏掉（#144-1）
+    const others = list.filter((p) => p.id !== (cur ? cur.id : state.serverStatus?.provider) && !p.local && (p.login ? !!(lst && lst.loggedIn) : p.hasKey));
     const box = $("us-acct-others");
     const keep = new Set([...box.querySelectorAll("details[open]")].map((d) => d.dataset.id));
     box.innerHTML = others.length ? `<div class="sub">${t("其他接口")}</div>` + others.map((p) =>
@@ -593,6 +698,7 @@
         const b = await api(`/api/billing?id=${encodeURIComponent(p.id)}${force ? "&refresh=1" : ""}`).catch(() => null);
         x = { bill: b && !b.error ? b : null };
       }
+      if (!live()) return;
       usOther.set(p.id, x);
       const d = box.querySelector(`details[data-id="${CSS.escape(p.id)}"]`);
       if (!d) return;
@@ -602,7 +708,7 @@
       el.classList.toggle("hot", br.lvl === 2);
       if (d.open) fill(d);
     }));
-    if (!box.querySelector("details")) box.innerHTML = "";
+    if (live() && !box.querySelector("details")) box.innerHTML = "";
   }
   // 提醒设置
   (function () {
@@ -630,6 +736,8 @@
       ${p.endpoints.length > 1 ? `<div class="tiny" id="pc-endpoint-l" style="margin:0 0 4px">${t("线路")}</div>
         <select id="pc-endpoint" aria-labelledby="pc-endpoint-l">${p.endpoints.map((e) =>
           `<option value="${esc(e.id)}" ${e.id === p.endpoint ? "selected" : ""}>${esc(pLabel(e))}</option>`).join("")}</select>` : ""}
+      ${p.endpointLost ? `<div class="tiny warn">${esc(t("原线路已下线，请重选线路并重填 Key。"))}</div>` : ""}
+      ${p && p.plainHttp ? `<div class="tiny warn">${esc(t("这个地址是明文 http，密钥和对话内容会不加密地发到对方机器上；能用 https 就换成 https。"))}</div>` : ""}
       <input id="pc-key" type="password" autocomplete="off"
         placeholder="${p.hasKey ? t("已保存（…{tail}），留空则不改", { tail: esc(p.keyTail) }) : t("粘贴 API Key")}">
       <div class="row-actions">
@@ -642,41 +750,69 @@
       <div class="tiny">${t("端点")} <code>${esc(p.baseUrl)}</code>${p.defaultModel ? ` · ${t("默认模型")} <code>${esc(p.defaultModel)}</code>` : ""}
         ${webUrl(p.keyUrl) ? `<br><a href="${esc(p.keyUrl)}" target="_blank" rel="noopener">${t("去官网创建 Key ↗")}</a>` : ""}
         <br>${esc(pHint(p) || t("Key 只存在本机应用私有目录，由 claude 的 apiKeyHelper 按需读取（不进环境变量），直连厂商的 Anthropic 兼容端点。"))}
-        <br>${t("建议到厂商控制台设个单日消费上限和余额提醒；怀疑 Key 泄漏了，就在那里作废、换个新的。")}</div>
+        <br>${t("建议在服务商后台设置额度上限；若怀疑泄漏请及时轮换 Key。")}</div>
       ${p.hasKey ? `<div id="pc-bill" class="bill"></div>` : ""}`;
     if (p.hasKey) loadBill(p);
     box.onclick = async (e) => {
-      const act = e.target.dataset && e.target.dataset.act;
-      if (!act) return;
-      if (act === "use") return useProvider(p);
+      const btn = e.target.closest && e.target.closest("button[data-act]");
+      const act = btn ? btn.dataset.act : (e.target.dataset && e.target.dataset.act);
+      if (!act || box._busy || (btn && btn.disabled)) return;
+      const runLocked = async (fn) => {
+        box._busy = true;
+        if (btn) btn.disabled = true;
+        try { return await fn(); }
+        finally { box._busy = false; if (btn && btn.isConnected) btn.disabled = false; }
+      };
+      if (act === "use") return runLocked(() => useProvider(p));
+      // 这张卡的身份与编辑代次：await 回来的旧回执只许动仍在原卡、且输入没被再改过的输入框。
+      // 以前 A 卡保存还没回来就切到 B：A 的旧闭包按全局 id 找 #pc-key，把 B 刚粘进去的 Key 清掉，
+      // 随后的刷新还会把 B 重画（BUG-UIFS-004）。
+      const keyEl = $("pc-key");
+      const live = () => state.provView === p.id && box.contains(keyEl) && $("pc-key") === keyEl;
       if (act === "clear") {
         if (!confirm(t("清除 {name} 的 Key？", { name: p.label }))) return;
-        // 没清掉就别说「已清除」（审查 D-04）
-        try { await post("/api/providers/save", { id: p.id, clearKey: true }); } catch (e2) { return toast(e2.message, true); }
-        return reloadProv(t("已清除"));
+        return runLocked(async () => {
+          // 没清掉就别说「已清除」（审查 D-04）
+          try { await post("/api/providers/save", { id: p.id, clearKey: true }); } catch (e2) { return toast(e2.message, true); }
+          if (!live()) return toast(t("已清除"));
+          return reloadProv(t("已清除"));
+        });
       }
-      const body = { id: p.id, apiKey: $("pc-key").value.trim() };
+      const body = { id: p.id, apiKey: keyEl.value.trim() };
       if ($("pc-endpoint")) body.endpoint = $("pc-endpoint").value;
+      else if (p.endpointLost) body.endpoint = p.endpoint;   // 只剩一条线路时没有下拉框，也得把新线路记下来，提示才会消失（196-凭据.1）
       // 还没 Key、输入框也空着：点保存不能说「已保存」，其实什么都没配上（审查 P3-3）
       if (act === "save" && !body.apiKey && !p.hasKey && !(body.endpoint && body.endpoint !== p.endpoint)) return toast(t("先把 API Key 粘进来再保存"), true);
-      if (act === "save" || body.apiKey || body.endpoint !== p.endpoint) {
-        try { await post("/api/providers/save", body); } catch (e2) { return toast(e2.message, true); }
-        $("pc-key").value = "";
-        if (act === "save") return reloadProv(t("已保存"), true);
-      }
-      await testAndShow(p.id);
+      return runLocked(async () => {
+        if (act === "save" || body.apiKey || body.endpoint !== p.endpoint) {
+          let r;
+          try { r = await post("/api/providers/save", body); } catch (e2) { return toast(e2.message, true); }
+          // 线路失效后只重选、没填新 Key：网关把旧 Key 清掉了（196-凭据.1）
+          const msg = r && r.keyCleared ? t("换了线路，旧 Key 已清掉，请重新填") : t("已保存");
+          if (!live()) return toast(msg);                          // 卡已切走：只报结果，不动当前卡
+          if (keyEl.value.trim() !== body.apiKey) return toast(msg); // 同卡提交后又敲了新内容：留着
+          keyEl.value = "";
+          if (r && r.keyCleared) return reloadProv(msg);
+          if (act === "save") return reloadProv(msg, true);
+        }
+        await testAndShow(p.id);
+      });
     };
   }
+  let testProvSeq = 0;
   async function testAndShow(id) {
     const el = $("pc-result"); if (!el) return;
+    const my = ++testProvSeq;
     el.className = "prov-state"; el.textContent = t("测试中…");
     const r = await post("/api/providers/test", { id }).catch((e) => ({ ok: false, message: e.message }));
+    if (my !== testProvSeq || !el.isConnected) return;
     el.className = "prov-state " + (r.ok ? "ok" : "err");
     el.textContent = (r.ok ? "✓ " : "✗ ") + r.message;
   }
   async function reloadProv(msg, thenTest) {
     toast(msg);
     const id = state.provView;
+    dropProvModels();   // 改的可能是别家（项目 / 定时任务菜单用的那份缓存）
     await loadProviders();
     if (id === state.providerActive) await loadModels(true);
     refreshSessModel();   // 默认型号可能改了：跟随默认（或钉在这家默认型号上）的会话标签跟着重画（#81）
@@ -709,12 +845,14 @@
     }
     const box = $("uf-list"); if (!box || !items) return;
     // 清单每行用它自己的字体显示名字，一眼能看出长什么样
-    box.innerHTML = items.map((f) => `<div class="uf-item" data-uf-id="${esc(f.id)}"><span class="uf-nm" style="font-family:${esc(Theme.fam(f.id))},var(--font-ui)">${esc(f.name)}</span>`
+    box.innerHTML = items.map((f) => `<div class="uf-item" data-uf-id="${esc(f.id)}"><span class="uf-nm" title="${esc(f.name)}" style="font-family:${esc(Theme.fam(f.id))},var(--font-ui)">${esc(f.name)}</span>`
       + `<small>${esc(f.fmt)} · ${esc(fmtSize(f.size))}</small><button type="button" class="icon-btn uf-del" title="${esc(t("删除"))}"><svg viewBox="0 0 24 24">${ICONS.del}</svg></button></div>`).join("");
     box.classList.toggle("hidden", !items.length);
   }
   async function importFont(file) {
     if (!file) return;
+    // 槽位在开始时取走：上传没完又从另一个槽位导入，ufFor 会被改掉，先回来的那个不能用到别的槽上（#133）
+    const slot = ufFor; ufFor = "";
     if (file.size > 40 * 1024 * 1024) { toast(t("字体文件不能超过 40 MB"), true); return; }
     toast(t("正在导入 {name}…", { name: file.name }));
     let r;
@@ -724,8 +862,7 @@
       if (!res.ok) throw new Error(r.message || r.error || "HTTP " + res.status);
     } catch (e) { toast(t("导入失败：{msg}", { msg: e.message }), true); return; }
     await loadFonts();
-    if (ufFor) { Theme.setType(ufFor, "u:" + r.font.id); paintFonts(null); }
-    ufFor = "";
+    if (slot) { Theme.setType(slot, "u:" + r.font.id); paintFonts(null); }
     toast(r.dup ? t("这个字体已经导入过了：{name}", { name: r.font.name }) : t("已导入 {name}", { name: r.font.name }));
     const row = document.querySelector(`#uf-list [data-uf-id="${r.font.id}"]`); if (row) MO.play(row, "mo-in-rise", 1400);
   }
@@ -873,6 +1010,19 @@
   $("ac-sw")?.addEventListener("change", (e) => { if (e.target.type === "color") setAccent(e.target.value.toLowerCase()); });
   // 换外观 / 深浅时色块跟着重算（theme.js 只改 html 属性，不发事件）
   new MutationObserver(() => renderAccent()).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-skin"] });
+
+  // ── 构成浅色的纸色（0.6.2）：拖动只预览，松手存进 ccapp-ui.json 的 gcPaper（50 = 默认，存成 null） ──
+  function renderPaper() {
+    const rg = $("gp-range"); if (!rg || !window.Theme || !Theme.gcPaperPref) return;
+    const v = Theme.gcPaperPref();
+    if (document.activeElement !== rg) rg.value = v;
+    rg.style.setProperty("--p", rg.value + "%");
+  }
+  $("gp-range")?.addEventListener("input", (e) => { Theme.gcPreview(+e.target.value); e.target.style.setProperty("--p", e.target.value + "%"); });
+  $("gp-range")?.addEventListener("change", (e) => { const v = +e.target.value; Theme.gcPreview(null); uiSet("gcPaper", v === 50 ? null : v); renderPaper(); });
+  $("gp-reset")?.addEventListener("click", () => { Theme.gcPreview(null); uiSet("gcPaper", null); renderPaper(); });
+  document.addEventListener("cc:ui", (e) => { if (e.detail.key === "gcPaper") renderPaper(); });
+  renderPaper();
 
   // ── 消息下面的按钮（0.4.20）：每个按钮点一下切显示 / 隐藏，藏法见 02-chat-view.js 的 paintActHide ──
   const ACT_NAME = { copy: tk("复制"), resend: tk("重发"), rewind: tk("回退到这里"), mark: tk("书签"), del: tk("删除"), share: tk("转发"), fork: tk("从这里分叉") };

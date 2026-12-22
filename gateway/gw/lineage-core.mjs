@@ -45,9 +45,15 @@ export async function scanSession(file, prev) {
   const fd = fs.openSync(file, "r");
   try {
     const head = headHash(fd, st.size);
-    let r = prev && prev.id === id && st.size >= prev.off && prev.head === head ? prev : emptyRecord(id);
+    // 增量续读的前提：这份 prev 是能接着往后读的记录。缓存可能被外部写坏（compacts:null 之类），
+    // 少了这道检查，prev.compacts.map / (prev.refs||[]).map 会抛错，刷新只记日志、坏记录留在缓存里（BUG-PERSIST-005）
+    const prevOk = prev && prev.id === id && Number.isFinite(prev.off) && st.size >= prev.off && prev.head === head &&
+      Array.isArray(prev.uu) && Array.isArray(prev.ts) && Array.isArray(prev.compacts) && (prev.refs == null || Array.isArray(prev.refs));
+    let r = prevOk ? prev : emptyRecord(id);
     if (r === prev) r = { ...prev, uu: prev.uu.slice(), ts: prev.ts.slice(), compacts: prev.compacts.map((c) => ({ ...c })), refs: (prev.refs || []).map((x) => ({ ...x })) };
     r.head = head; r.size = st.size; r.birth = st.birthtimeMs || r.birth || 0;
+    // 引用去重表：以前每个匹配都 r.refs.find 线性扫，伪造一条含几万个引用的记录就是 O(n²)（审查 11-05）
+    const refMap = new Map((r.refs || []).map((x) => [x.id, x]));
     let pos = r.off, rest = Buffer.alloc(0);
     // 每读 1MB 让一下事件循环：大会话首次建索引要读几百 MB，一口气读完网关会冻住好几秒（审查 v0.5.3 B1）
     const CH = 1 << 20;
@@ -67,8 +73,15 @@ export async function scanSession(file, prev) {
       rest = Buffer.from(data.subarray(start));
       if (rest.length > 64 << 20) rest = Buffer.alloc(0);   // 单行超长（巨型工具结果）：不要它，免得吃光内存
     }
-    // 最后一行没换行：可能还在写，下次从它开头再读
+    // 最后一行没换行：可能还在写，下次从它开头再读。但导入的会话包常把最后一行完整写到最后（没有换行），
+    // 那不是半行：JSON 能解析就收下并推进 off，否则留给下次。
     r.off = pos - rest.length;
+    if (rest.length && rest.length <= 8e6) {
+      const s = rest.toString("utf8");
+      if (s.includes('"uuid"')) {
+        try { JSON.parse(s); line(rest, pos - rest.length); r.off = pos; } catch {}
+      }
+    }
     return r;
 
     function line(b, at) {
@@ -100,9 +113,10 @@ export async function scanSession(file, prev) {
       for (const b of Array.isArray(e.message?.content) ? e.message.content : []) {
         if (b?.type !== "tool_use") continue;
         for (const m of JSON.stringify(b.input || {}).matchAll(REF)) {
-          const x = r.refs.find((y) => y.id === m[1]);
+          const x = refMap.get(m[1]);
           if (m[1] === id) continue;
-          if (x) x.n++; else r.refs.push({ id: m[1], at: e.uuid, ts, turn: r.turns, n: 1 });
+          if (x) x.n++;
+          else if (r.refs.length < 256) { const y = { id: m[1], at: e.uuid, ts, turn: r.turns, n: 1 }; refMap.set(m[1], y); r.refs.push(y); }
         }
       }
     }
@@ -147,7 +161,15 @@ export function direction(a, b, r, names = {}) {
   if (!parent) {
     const tally = {};
     for (const v of [votes.after, votes.name]) if (v) tally[v] = (tally[v] || 0) + 1;
-    parent = Object.entries(tally).sort((x, y) => y[1] - x[1])[0]?.[0] || (a.firstTs <= b.firstTs ? a.id : b.id);
+    const top = Object.entries(tally).sort((x, y) => y[1] - x[1]);
+    // 两票各投一边（1:1）时不能按插入顺序取 after：注释说的是取开始得早的那个
+    const win = top.length && (top.length === 1 || top[0][1] > top[1][1]) ? top[0][0] : null;
+    // 真实分叉副本是从第 0 行原样复制的，父子 firstTs 往往相同；这时用 birthtime 兜底，
+    // 否则比较恒取 a，1:1 平票会把两个方向都判丢（#129 回归）
+    const earlier = a.firstTs !== b.firstTs ? (a.firstTs < b.firstTs ? a.id : b.id)
+      : a.birth && b.birth && a.birth !== b.birth ? (a.birth < b.birth ? a.id : b.id)
+      : (a.firstTs <= b.firstTs ? a.id : b.id);
+    parent = win || earlier;
   }
   return { parent, child: parent === a.id ? b.id : a.id, votes };
 }

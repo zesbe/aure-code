@@ -1,5 +1,6 @@
 // 十路并发 Bug 审查（11-01）的回归测试：一条一个，编号对应报告 B01–B30
 import "../gw/config.mjs";
+import "./fixtures/uc-baseline.mjs";   // 共用 home 里前面测试留下的 ~/.claude 改动先认下，免得真起一轮时卡在确认卡片
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -70,7 +71,10 @@ test.skip("B20 git 超时：连它拉起的钩子一起结束，不在后台接�
   const { d, g } = repo("b20");
   g("config", "user.email", "t@t"); g("config", "user.name", "t");
   const mark = path.join(d, "..", "b20-hook-done");
-  fs.writeFileSync(path.join(d, ".git", "hooks", "pre-commit"), `#!/bin/sh\nsleep 3\necho done > "${mark}"\n`, { mode: 0o755 });
+  // 网关的假 PREFIX PATH 不含开发机 /usr/bin；sleep 用本机绝对路径，免得钩子跳过等待却返回 0。
+  const sleep = execFileSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).trim();
+  const quote = (s) => "'" + s.replace(/'/g, "'\\''") + "'";
+  fs.writeFileSync(path.join(d, ".git", "hooks", "pre-commit"), `#!/bin/sh\nset -e\n${quote(sleep)} 3\nprintf done > ${quote(mark)}\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(d, "a.txt"), "x"); g("add", "a.txt");
   const t0 = Date.now();
   const r = await _gitForTest(d, ["commit", "-q", "-m", "m"], { timeout: 800 });
@@ -204,6 +208,10 @@ test("B05 定时任务不塞进同一会话里空闲着的手动轮次", async (
   const { RUNS } = await import("../gw/runs.mjs");
   let injected = 0;
   const sid = crypto.randomUUID();
+  // 会话文件得在：不在的会话排着的消息会被 pump 丢掉（195-W.1）
+  const { PATHS } = await import("../gw/config.mjs");
+  const tf = path.join(PATHS.projects, "-b05", sid + ".jsonl");
+  fs.mkdirSync(path.dirname(tf), { recursive: true }); fs.writeFileSync(tf, "");
   RUNS.set("b05-manual", { id: "b05-manual", text: "", startedAt: Date.now(), log: [], sessionId: sid, idle: true, ended: false, inputOpen: true, provider: "x", lane: "s:" + sid, inject: () => { injected++; return true; }, pendingInject: [] });
   try {
     const it = enqueue({ internal: true, message: "定时任务正文", sessionId: sid, sched: { taskId: "t", key: "k" }, unattended: true, timeoutMs: 60000 });
@@ -212,17 +220,20 @@ test("B05 定时任务不塞进同一会话里空闲着的手动轮次", async (
     const i = QUEUE.findIndex((q) => q.id === it.id);
     assert.ok(i >= 0, "排在队里等那一轮结束");
     QUEUE.splice(i, 1);
-  } finally { RUNS.delete("b05-manual"); }
+  } finally { RUNS.delete("b05-manual"); fs.rmSync(path.dirname(tf), { recursive: true, force: true }); }
 });
 
 test("B16/B17 一次性任务到点排队：计时不把它当过期关掉；排队中被删，醒来后不再入队", async (t) => {
   const { _schedForTest: S } = await import("../gw/sched.mjs");
   const { QUEUE } = await import("../gw/queue.mjs");
-  const { RUNS } = await import("../gw/runs.mjs");
+  const { RUNS, maxParallel } = await import("../gw/runs.mjs");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const task = { id: "b17", name: "b17", prompt: "做事", on: true, freq: { kind: "once" }, nextAt: null, busy: "queue", session: "new", perm: "read" };
   S.DB.tasks.push(task);
-  RUNS.set("b17-busy", { id: "b17-busy", text: "", startedAt: Date.now(), log: [], idle: false, ended: false });
+  // 0.6.10：busy 按 RUNS.size >= maxParallel 算（和 queue.pump 同口径），要把并行槽占满才会排队
+  const fakes = [];
+  for (let i = 0; i < maxParallel(); i++) { const id = "b17-busy" + i; fakes.push(id); RUNS.set(id, { id, text: "", startedAt: Date.now(), log: [], idle: false, ended: false }); }
+  t.after(() => { for (const id of fakes) RUNS.delete(id); });
   const allow = S.DB.allowLogin; S.DB.allowLogin = true;   // 测试环境默认接口是订阅账户：不放开的话一进来就跳过了
   t.after(() => { S.DB.allowLogin = allow; });
   const q0 = QUEUE.length;
@@ -233,7 +244,7 @@ test("B16/B17 一次性任务到点排队：计时不把它当过期关掉；排
   assert.ok(!S.runlog().some((r) => r.taskId === "b17" && /时间已过/.test(r.msg)));
   // 排队中被删，别的对话又正好在醒来前结束
   S.DB.tasks.splice(S.DB.tasks.indexOf(task), 1);
-  RUNS.delete("b17-busy");
+  for (const id of fakes) RUNS.delete(id);
   t.mock.timers.tick(30000);
   await going;
   assert.equal(QUEUE.length, q0, "删了的任务不能再入队");

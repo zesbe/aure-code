@@ -18,7 +18,36 @@ import java.util.regex.Pattern;
 final class PrivRules {
     private PrivRules() {}
 
+    /** 动到本应用（pkg）、Shizuku / Sui 自己的命令：开了免确认也照样问（别让一条命令把保护本身拆掉）。
+     *  只是尽力而为：写法看不清的（变量、命令替换、通配、转义、编码解码、把输出再当命令跑的 xargs / sh）一律当成可能动到，回到确认框；
+     *  引号去掉前后都看（cc.codro"i"d、ba''se64 这种拆词，审查 0601 中-3、0601b）。脚本文件里写的看不见，拦不住 */
+    static boolean touchesSelf(String text, String pkg) {
+        String x = text.toLowerCase(Locale.ROOT).replace("\"", "").replace("'", "");
+        if (OPAQUE.matcher(text).find() || OPAQUE.matcher(x).find()) return true;
+        return x.contains(pkg) || x.contains("shizuku") || x.contains("rikka") || x.contains("/data/adb");
+    }
+    /** 免问的命令（am force-stop 这类）点了本应用或 Shizuku 的名：也要问 —— 一条 am force-stop cc.codroid 就把网关和在跑的任务全停了（审查 0601c）。
+     *  只看字面，不套 OPAQUE：查看类命令里的通配、正则很常见，套上就全变成要问了 */
+    static boolean namesSelf(String text, String pkg) {
+        String x = text.toLowerCase(Locale.ROOT).replace("\"", "").replace("'", "");
+        return x.contains(pkg) || x.contains("shizuku") || x.contains("rikka");
+    }
+    static final Pattern OPAQUE = Pattern.compile("[$`\\\\*?\\[]|\\b(eval|source|base64|base32|xxd|printf|rev|tr|od|sed|awk|xargs|sh|mksh|bash|ash|dash|zsh|openssl|gzip|gunzip|zcat|perl|python3?)\\b"
+        // 从管道读命令跑的来源（/dev/stdin、/dev/fd、/proc/self/fd…），和命令位置上的 . （source，前面可能是 ; & | ( { } 或 then / do / else）（审查 0601c、0601d）
+        + "|/dev/(stdin|fd)|/proc/[^/\\s]+/fd|(^|[;&|(){}\n])\\s*\\.\\s|\\b(then|do|else)\\s+\\.\\s");
+
     /** 不能免问就返回 true。env：请求自带了环境变量；cwd：请求的工作目录 */
+    /** Consent 验签时认不认这把钥匙：只认本机生成（KeyProperties.ORIGIN_GENERATED = 1）、要求每次使用都验证锁屏的
+     *  （有效期 0；有的系统版本报 -1）。导入的钥匙、「解锁后若干秒内可用」的钥匙都不认（11-03 审查 H-2） */
+    static boolean consentKeyOk(int origin, boolean authRequired, int validitySec) {
+        return origin == 1 && authRequired && validitySec <= 0;
+    }
+
+    /** am start 算不算拉起来了：退出码 0，且没报 Error（有的版本出错也退 0）。「已在前台、只把任务挪到前面」的 Warning 也算 */
+    static boolean amStarted(int rc, String out) {
+        return rc == 0 && out != null && !out.contains("Error") && !out.contains("Exception");
+    }
+
     static boolean risky(String[] argv) { return risky(argv, false, null); }
 
     static boolean risky(String[] argv, boolean env, String cwd) {
@@ -196,7 +225,9 @@ final class PrivRules {
                 for (String x : a) if (x.matches("-[A-Za-z]*R.*|--recursive")) return false;
                 return true;
             case "sort":
-                for (String x : a) if (x.matches("-[A-Za-z]*o.*|--output.*")) return false;
+                // -o 写文件；--compress-program 会起外部程序，-T 指临时目录（GNU sort，PATH 指到工具包时用的是它，11-03 审查 L-17）。
+                // 长选项能缩写（--comp、--te），按前缀拦
+                for (String x : a) if (x.matches("-[A-Za-z]*[oT].*|--(o|co|t).*")) return false;
                 return true;
             case "uniq": {   // uniq 输入 输出：第二个文件名是写
                 int files = 0;

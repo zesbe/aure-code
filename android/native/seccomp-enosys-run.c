@@ -56,10 +56,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/audit.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -98,12 +102,28 @@
 #ifndef PTRACE_SETREGSET
 #define PTRACE_SETREGSET 0x4205
 #endif
+#ifndef PTRACE_GET_SYSCALL_INFO
+#define PTRACE_GET_SYSCALL_INFO 0x420e
+#endif
 #ifndef NT_PRSTATUS
 #define NT_PRSTATUS 1
+#endif
+#ifndef PSR_MODE32_BIT
+#define PSR_MODE32_BIT 0x00000010UL
 #endif
 
 #define SYS_SECCOMP_CODE 1      /* SIGSYS 的 si_code：由 seccomp 过滤器触发 */
 #define ENOSYS_ 38
+
+/* Linux UAPI ptrace_syscall_info (88 bytes)：直接声明稳定 ABI 布局，避免 glibc <sys/ptrace.h> 与 <linux/ptrace.h> 宏/结构体名冲突。 */
+struct cc_syscall_info {
+    uint8_t op;
+    uint8_t pad[3];
+    uint32_t arch;
+    uint64_t instruction_pointer;
+    uint64_t stack_pointer;
+    uint64_t payload[8];
+};
 
 /* arm64 的 NT_PRSTATUS 内容（struct user_pt_regs）。x0 = regs[0]。
    不包含 <sys/user.h>：bionic 上不一定有，而且这点结构自己写更稳。 */
@@ -165,22 +185,27 @@ static long get_syscall_nr(pid_t pid, siginfo_t *si) {
     return nr;
 }
 
+/* 有界字符串长度：/proc 截断或畸形直接调用都不能让 strlen/strcmp 越过调用方缓冲区。 */
+static size_t bounded_len(const char *s, size_t cap) {
+    size_t n = 0;
+    if (s) while (n < cap && s[n]) n++;
+    return n;
+}
+
 /* 跟进模式：exec 之后是不是自己要用 ptrace 的工具 —— 是就放手（连同它以后的子进程） */
-static int wants_ptrace(pid_t pid) {
-    char path[64], exe[512];
-    snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
-    ssize_t n = readlink(path, exe, sizeof exe - 1);
-    if (n <= 0) return 0;
-    exe[n] = 0;
-    const char *base = strrchr(exe, '/');
-    base = base ? base + 1 : exe;
+static int detach_name(const char *base) {
     static const char *builtin[] = { "gdb", "gdbserver", "strace", "ltrace", "lldb", "lldb-server",
                                      "valgrind", "proot", "seccomp-enosys-run", NULL };
-    for (int i = 0; builtin[i]; i++) if (strcmp(base, builtin[i]) == 0) return 1;
+    /* 调用方路径缓冲均为 512 字节；空名、无 NUL 的超长名都不是合法可执行文件名。 */
+    size_t bl = bounded_len(base, 512);
+    if (bl == 0 || bl == 512) return 0;
+    for (int i = 0; builtin[i]; i++) {
+        size_t l = bounded_len(builtin[i], 512);
+        if (l == bl && memcmp(base, builtin[i], bl) == 0) return 1;
+    }
     /* 版本号后缀（gdb-18.1、python3.13 这类）不算：只认完整程序名，宁可漏也别误放 */
     const char *extra = getenv("ENOSYS_RUN_DETACH");
     if (extra && *extra) {
-        size_t bl = strlen(base);
         for (const char *p = extra; *p; ) {
             const char *e = strchr(p, ':');
             size_t l = e ? (size_t)(e - p) : strlen(p);
@@ -192,8 +217,84 @@ static int wants_ptrace(pid_t pid) {
     return 0;
 }
 
+static const char *base_of(const char *p) { const char *b = strrchr(p, '/'); return b ? b + 1 : p; }
+
+static int ends_with(const char *s, const char *t) {
+    size_t a = strlen(s), b = strlen(t);
+    return a >= b && strcmp(s + a - b, t) == 0;
+}
+
+/* 经加载器跑的（targetSdk 36：exec 垫片把 exec 改成 linker64 / APK 里的 glibc ld.so）：内核眼里的程序是加载器，
+   真正的程序在命令行里 —— linker64 是第二个参数；glibc ld.so 跳过它自己的选项后第一个（审查 #108 09-006） */
+static int loader_target(pid_t pid, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    char path[64], buf[4096];
+    snprintf(path, sizeof path, "/proc/%d/cmdline", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    static const char *withval[] = { "--argv0", "--library-path", "--preload", "--audit", "--inhibit-rpath",
+                                     "--glibc-hwcaps-prepend", "--glibc-hwcaps-mask", NULL };
+    char *p = buf, *end = buf + n;
+    /* argv[0]（加载器自己）与每个参数都必须在已读范围内完整 NUL 结尾，截断的尾巴不当目标。 */
+    size_t l = bounded_len(p, (size_t)(end - p));
+    if (l == (size_t)(end - p)) return 0;
+    p += l + 1;
+    while (p < end) {
+        size_t left = (size_t)(end - p);
+        l = bounded_len(p, left);
+        if (l == left) return 0;
+        if (strncmp(p, "--", 2) != 0) { snprintf(out, cap, "%s", p); return 1; }
+        int skip = 0;
+        for (int i = 0; withval[i]; i++) if (strcmp(p, withval[i]) == 0) skip = 1;
+        p += l + 1;
+        if (skip) {
+            if (p >= end) return 0;
+            left = (size_t)(end - p);
+            l = bounded_len(p, left);
+            if (l == left) return 0;
+            p += l + 1;
+        }
+    }
+    return 0;
+}
+
+static int wants_ptrace(pid_t pid) {
+    char path[64], exe[512];
+    snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
+    ssize_t n = readlink(path, exe, sizeof exe - 1);
+    if (n <= 0) return 0;
+    exe[n] = 0;
+    const char *base = base_of(exe);
+    if (detach_name(base)) return 1;
+    if (strcmp(base, "linker64") == 0 || strcmp(base, "linker") == 0 ||
+        ends_with(base, "libldlinux.so") || ends_with(base, "ld-linux-aarch64.so.1")) {
+        char prog[512];
+        if (loader_target(pid, prog, sizeof prog)) return detach_name(base_of(prog));
+    }
+    return 0;
+}
+
+#ifndef PSR_MODE32_BIT
+#define PSR_MODE32_BIT 0x00000010UL
+#endif
+
+static pid_t wait_eintr(pid_t who, int *status, int options) {
+    pid_t p;
+    while ((p = waitpid(who, status, options)) < 0 && errno == EINTR) {}
+    return p;
+}
+
 /* 把 x0 写成 -ENOSYS。成功返回 0。 */
 static int set_return_enosys(pid_t pid) {
+    struct cc_syscall_info sci;
+    memset(&sci, 0, sizeof sci);
+    if (ptrace(PTRACE_GET_SYSCALL_INFO, pid, (void *)(long)sizeof sci, &sci) > 0) {
+        if (sci.arch != AUDIT_ARCH_AARCH64) return -1;
+    }
     struct arm64_regs regs;
     struct iovec iov;
     memset(&regs, 0, sizeof regs);
@@ -201,6 +302,9 @@ static int set_return_enosys(pid_t pid) {
     iov.iov_len = sizeof regs;
 
     if (ptrace(PTRACE_GETREGSET, pid, (void *)(long)NT_PRSTATUS, &iov) != 0) {
+        return -1;
+    }
+    if (iov.iov_len != sizeof regs || (regs.pstate & PSR_MODE32_BIT) != 0) {
         return -1;
     }
     regs.regs[0] = (unsigned long)-ENOSYS_;
@@ -217,7 +321,7 @@ static int supervise(pid_t leader) {
     pid_t pid;
     int exit_code = 127;
 
-    while ((pid = waitpid(-1, &status, __WALL)) > 0) {
+    while ((pid = wait_eintr(-1, &status, __WALL)) > 0) {
         if (WIFEXITED(status)) {
             if (pid == leader) exit_code = WEXITSTATUS(status);
             del_known(pid);
@@ -236,20 +340,29 @@ static int supervise(pid_t leader) {
         int deliver = sig;
 
         if (!is_known(pid)) {
-            /* 新线程第一次报到：就是那次初始 SIGSTOP，放行不投递 */
+            /* 新线程第一次报到：若是初始 SIGSTOP 则放行不投递；若先到的是其它信号，记录后按原信号继续处理/转发 */
             add_known(pid);
             if (sig == SIGSTOP) deliver = 0;
-        } else if (sig == SIGTRAP && (status >> 16) != 0) {
+        }
+        if (deliver != 0 && sig == SIGTRAP && (status >> 16) != 0) {
             /* ptrace 事件停（clone / fork / vfork / exec）：不是信号，别投进目标程序。
                开了 TRACEEXEC 之后 exec 也走这里，所以剩下的裸 SIGTRAP 就是真信号，照常投递 */
             deliver = 0;
-            if (follow && (status >> 16) == PTRACE_EVENT_EXEC && wants_ptrace(pid)) {
-                if (verbose) fprintf(stderr, "[enosys] pid %d: exec 了要用 ptrace 的工具，放手\n", (int)pid);
-                del_known(pid);
-                ptrace(PTRACE_DETACH, pid, 0, 0);
-                continue;
+            if ((status >> 16) == PTRACE_EVENT_EXEC) {
+                /* Go 等多线程运行时常由非组长工作线程发起 execve，旧线程 TID 被内核直接销毁且不发退出事件；
+                   若不从 known 表剔除，长会话 TID 回绕复用时会把新子线程的首个自动挂接 SIGSTOP 当真信号投递导致进程组挂死 */
+                unsigned long old_tid = 0;
+                if (ptrace(PTRACE_GETEVENTMSG, pid, 0, &old_tid) == 0 && old_tid > 0 && (pid_t)old_tid != pid) {
+                    del_known((pid_t)old_tid);
+                }
+                if (follow && wants_ptrace(pid)) {
+                    if (verbose) fprintf(stderr, "[enosys] pid %d: exec 了要用 ptrace 的工具，放手\n", (int)pid);
+                    del_known(pid);
+                    ptrace(PTRACE_DETACH, pid, 0, 0);
+                    continue;
+                }
             }
-        } else if (sig == SIGSYS) {
+        } else if (deliver != 0 && sig == SIGSYS) {
             siginfo_t si;
             memset(&si, 0, sizeof si);
             /* 只改安卓自己那层：它的过滤器是不带数据的 SECCOMP_RET_TRAP（si_errno = RET_DATA = 0）。
@@ -257,18 +370,25 @@ static int supervise(pid_t leader) {
                （审查 10-29 第六份 中2）。自带沙箱又用零数据的程序，把名字写进 ENOSYS_RUN_DETACH，exec 时整个放手 */
             if (ptrace(PTRACE_GETSIGINFO, pid, 0, &si) == 0 &&
                 si.si_code == SYS_SECCOMP_CODE && si.si_errno == 0) {
-                if (verbose) {
-                    fprintf(stderr, "[enosys] pid %d: 拦下 syscall %ld → ENOSYS\n",
-                            (int)pid, get_syscall_nr(pid, &si));
+#ifdef si_arch
+                if (si.si_arch != AUDIT_ARCH_AARCH64) {
+                    /* 非 AArch64 架构（如 32 位兼容进程）不改寄存器，原样投递 */
+                } else
+#endif
+                {
+                    if (verbose) {
+                        fprintf(stderr, "[enosys] pid %d: 拦下 syscall %ld → ENOSYS\n",
+                                (int)pid, get_syscall_nr(pid, &si));
+                    }
+                    if (set_return_enosys(pid) == 0) {
+                        deliver = 0;        /* 已经"返回"了 ENOSYS，别再投信号 */
+                    }
+                    /* 设置寄存器失败就按原样投递：退化成不介入，比吞掉信号安全 */
                 }
-                if (set_return_enosys(pid) == 0) {
-                    deliver = 0;        /* 已经"返回"了 ENOSYS，别再投信号 */
-                }
-                /* 设置寄存器失败就按原样投递：退化成不介入，比吞掉信号安全 */
             }
         }
 
-        if (ptrace(PTRACE_CONT, pid, 0, deliver) != 0) {
+        if (ptrace(PTRACE_CONT, pid, 0, (void *)(long)deliver) != 0) {
             if (errno == ESRCH) continue;   /* 线程刚好没了，无所谓 */
             perror("ptrace(PTRACE_CONT)");
             return 127;
@@ -288,7 +408,20 @@ static void usage(const char *argv0) {
         "  -f   跟进模式：它 fork / exec 出来的整棵进程树都罩住\n", argv0);
 }
 
+/* ENOSYS_RUN_PIDFD 只收纯十进制 int 范围内的 fd 3..INT_MAX；atoi 的溢出与 "3junk" 都不能写进别的 fd。 */
+static int parse_pidfd(const char *s) {
+    if (!s || *s < '0' || *s > '9') return -1;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || !end || *end != '\0' || v <= 2 || v > INT_MAX) return -1;
+    return (int)v;
+}
+
 int main(int argc, char **argv) {
+    /* 正常 CRT 总会满足；直接调用 / 畸形入口也不能在 usage、选项扫描或错误日志里解空指针。 */
+    if (argc < 1 || !argv || !argv[0] || !*argv[0]) return 127;
+    for (int i = 1; i < argc; i++) if (!argv[i]) return 127;
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
         if (strcmp(argv[argi], "-v") == 0 || strcmp(argv[argi], "--verbose") == 0) {
@@ -311,14 +444,30 @@ int main(int argc, char **argv) {
 
     fflush(NULL);               /* fork 前清干净，别让缓冲区被复制成两份 */
 
+    /* ENOSYS_RUN_PIDFD=<fd>：把目标进程的 pid 写进这个 fd（网关拿它认出这一轮的 claude —— 发行版里 claude 不可转储，
+       /proc 里看不见，这台内核也没有 /proc/<pid>/task/<tid>/children 可查，见 gateway/gw/run.mjs privWitness）。
+       子进程里关掉它、摘掉变量：claude 起的东西里再套一层监督器时别往一个不相干的 fd 里写 */
+    int pidfd = -1;
+    { const char *pf = getenv("ENOSYS_RUN_PIDFD"); if (pf) pidfd = parse_pidfd(pf); unsetenv("ENOSYS_RUN_PIDFD"); }
+    /* 网关起的（带 ENOSYS_RUN_PIDFD）：网关没了就跟着走。claude 的 PDEATHSIG 指向的是这一层（nodump.c），
+       这层不跟着走，网关崩了 claude 那棵树会一直跑到下次起网关才被清（DeepSeek 复核 v067 建议 5）。
+       终端里用户自己套的监督器不设：nohup / 后台跑的程序不该因为启动它的 shell 退出而被杀 */
+    if (pidfd >= 0) {
+        pid_t pp = getppid();
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != pp) return 127;     /* 设之前网关已经没了 */
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork");
         return 127;
     }
 
+    if (pid > 0 && pidfd >= 0) { dprintf(pidfd, "%d\n", (int)pid); close(pidfd); }
     if (pid == 0) {
         /* 子进程 */
+        if (pidfd >= 0) close(pidfd);
         if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) {
             /* 拦不住跟踪就照常跑 —— 退化成"没有这个工具"，而不是拒绝启动。
                某些 SELinux 策略会拒绝，这里不该因此把用户挡在门外。 */
@@ -332,24 +481,22 @@ int main(int argc, char **argv) {
 
     /* 父进程：先等 exec 后的初始 SIGTRAP，再设选项 */
     int status;
-    if (waitpid(pid, &status, 0) < 0) {
+    if (wait_eintr(pid, &status, 0) < 0) {
         perror("waitpid");
         return 127;
     }
+    /* exec 之前到的信号也会先停一次：不是 exec 的 SIGTRAP 就原样投回去、接着等，别吞掉（11-04 报告 二） */
+    for (int i = 0; i < 64 && WIFSTOPPED(status) && WSTOPSIG(status) != SIGTRAP; i++) {
+        if (ptrace(PTRACE_CONT, pid, 0, (void *)(long)WSTOPSIG(status)) != 0) break;
+        if (wait_eintr(pid, &status, 0) < 0) { perror("waitpid"); return 127; }
+    }
     if (!WIFSTOPPED(status)) {
         /* 还没进跟踪就结束了（比如 exec 失败） */
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 127;
+        /* 被信号结束的照 shell 的规矩报 128+信号（审查 #108 09-008）：以前一律 127，和「找不到命令」混在一起 */
+        return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 127;
     }
-
-    add_known(pid);
-    /* 跟进模式不设 EXITKILL：监督器退出时后代自动解除跟踪继续跑，别连坐杀掉后台进程 */
-    long opts = follow ? (PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK)
-                       : (PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL);
-    if (ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)opts) != 0) {
-        perror("ptrace(PTRACE_SETOPTIONS)");
-        return 127;
-    }
-    /* 自己不能被这些信号打死（要活着带回退出码），收到就转给目标，见 forward() */
+    /* 自己不能被这些信号打死（要活着带回退出码），收到就转给目标，见 forward()。
+       提前到 wants_ptrace 早退分支之前安装，避免 `-f gdb` 等早放手路径下收到 SIGTERM 时被杀并漏转信号（P2-07） */
     g_leader = pid;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -360,6 +507,24 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
+
+    /* 跟进模式下，一上来跑的就是 gdb / strace 这类要自己 ptrace 的：同中途 exec 到它们时一样放手（见 supervise），
+       不然它 fork 出的被调试程序被我们先跟上了，它自己 attach 不上（11-04 报告 二） */
+    if (follow && wants_ptrace(pid)) {
+        if (verbose) fprintf(stderr, "[enosys] pid %d 自己要用 ptrace，放手\n", (int)pid);
+        ptrace(PTRACE_DETACH, pid, 0, 0);
+        if (wait_eintr(pid, &status, 0) < 0) { perror("waitpid"); return 127; }
+        return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 127;
+    }
+
+    add_known(pid);
+    /* 跟进模式不设 EXITKILL：监督器退出时后代自动解除跟踪继续跑，别连坐杀掉后台进程 */
+    long opts = follow ? (PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK)
+                       : (PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL);
+    if (ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)opts) != 0) {
+        perror("ptrace(PTRACE_SETOPTIONS)");
+        return 127;
+    }
 
     if (ptrace(PTRACE_CONT, pid, 0, 0) != 0) {
         perror("ptrace(PTRACE_CONT)");

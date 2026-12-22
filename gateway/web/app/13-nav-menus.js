@@ -1,28 +1,37 @@
   // ── 侧栏 / 整页 ───────────────────────────────────────────────────
   // 侧栏（#drawer）只放：新对话、去哪（导航）、对话列表、账户行。设置 / 能力 / 扩展 / 用量 / 帮助是主区域的整页（#pages），
   // 宽屏时侧栏和右侧窗格都留着、整页只占对话那一块；窄屏整页盖住对话，返回键回到对话。
-  function openDrawer(tab) {
-    if (tab && tab !== "sessions") return openPage(tab);
+  function refreshDrawerData(tab) {
+    refreshStatus();
+    loadSessions();
+    if (!tab) loadCaps();
+    loadProjects(); loadSched();
+  }
+  function openDrawer(tab, sub, opts) {
+    if (tab && tab !== "sessions") return openPage(tab, sub);
     if (window.CCLayout && CCLayout.expand && CCLayout.expand()) return;   // 三栏收起时：回到常驻，布局层会回调这里把内容填上
     OV.closeAll();
     MO.cancel(drawerEl);
     // 收到一半又打开：从停下的位置用弹簧弹回来，别跳
     const back = drawerEl._moShut ? drawerEl._moShut() : null;
+    drawerEl._gestureReset?.();
     const wasHidden = drawerEl.classList.contains("hidden");
+    // 手机竖屏打开侧栏时先收起输入区焦点，避免软键盘在用户首点会话时失焦弹回导致列表位错
+    if (wasHidden && !(window.CCLayout && CCLayout.docked())) {
+      const ae = document.activeElement;
+      if (ae && !drawerEl.contains(ae) && typeof ae.blur === "function" && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT")) ae.blur();
+    }
     if (back != null) MO.spring(drawerEl.querySelector(".drawer-panel"), "snap", (p) => ({ transform: `translateX(${back * (1 - p)}px)` }));
     drawerEl.classList.remove("hidden");
-    refreshStatus();
-    loadSessions();
-    if (!tab) loadCaps();
     renderSideNav();
-    loadProjects(); loadSched();
-    // 条目一个接一个跟上（点菜单键、横滑拉出都放）；点菜单键的再加遮罩淡入、面板弹出 ——
-    // 横滑拉出的面板跟着手指走（手势把面板动画关了），松手由手势那边用弹簧落定。常驻左栏不放
+    const deferRefresh = !!(opts && opts.deferRefresh);
+    if (!deferRefresh) refreshDrawerData(tab);
+    // 点菜单键打开时播放条目的错开与淡入；横滑拉出期间跳过错开动画与首帧并发拉取，避免跟手拖动首帧卡顿
     const panel = drawerEl.querySelector(".drawer-panel");
-    if (wasHidden && MO.on() && panel && !(window.CCLayout && CCLayout.docked())) {
+    if (!deferRefresh && wasHidden && MO.on() && panel && !(window.CCLayout && CCLayout.docked())) {
       MO.stagger(drawerEl.querySelectorAll(".side-new, .side-nav > .nav-item, .side-recent > :is(h4, .sr-item)"), 14);
-      MO.play(drawerEl, "mo-items", 1600);
-      if (panel.style.animation !== "none") MO.play(drawerEl, "mo-enter", 1400);
+      MO.play(drawerEl, "mo-items", 1600, false);
+      if (panel.style.animation !== "none") MO.play(drawerEl, "mo-enter", 1400, false);
     }
   }
   // 三栏宽屏时侧栏常驻在左边：开会话之类顺手的关闭不收它，只有用户点收起 / 菜单键（force）才收
@@ -32,6 +41,8 @@
   function closeDrawer(force, fling) {
     if (!force && window.CCLayout && CCLayout.docked()) return;
     if (drawerEl.classList.contains("hidden") || drawerEl._moShut) return;
+    // 「自定常驻项」的勾选态只在这一次打开里有效：收起侧栏就退出，下次打开回到普通列表（群反馈 11-06）
+    if (navEdit) { navEdit = false; renderSideNav(); }
     const panel = drawerEl.querySelector(".drawer-panel");
     MO.cancel(drawerEl);
     if (!MO.on() || !panel || !panel.animate) { drawerEl.classList.add("hidden"); return; }
@@ -66,10 +77,12 @@
     const ease = fling ? "cubic-bezier(.2,.7,.3,1)" : "cubic-bezier(.4,0,.2,1)";
     const a = panel.animate([{ transform: `translateX(${x0}px)` }, { transform: `translateX(${side * w}px)` }], { duration: dur, easing: ease, fill: "forwards" });
     // 遮罩底色和毛玻璃一起褪（毛玻璃一开始就关掉的话，背景会「突然一清」）；不对整个 #drawer 做透明度 —— 那会连面板一起淡、旧 WebView 上留残影
-    const b = drawerEl.animate([{ backgroundColor: bg, backdropFilter: bf }, { backgroundColor: "transparent", backdropFilter: "blur(0px)" }], { duration: dur, easing: "linear", fill: "forwards" });
+    // 毛玻璃单独走 steps(4)：和拖动时一样只换 4 档，别让 WebView 每帧重新模糊整屏
+    const b = drawerEl.animate([{ backgroundColor: bg }, { backgroundColor: "transparent" }], { duration: dur, easing: "linear", fill: "forwards" });
+    const bfa = drawerEl.animate([{ backdropFilter: bf }, { backdropFilter: "blur(0px)" }], { duration: dur, easing: "steps(4, end)", fill: "forwards" });
     const clean = () => {
       drawerEl._moShut = null; drawerEl._moLeave = null; drawerEl.classList.remove("mo-shut");
-      a.cancel(); b.cancel();
+      a.cancel(); b.cancel(); bfa.cancel();
       panel.style.animation = panel.style.transition = panel.style.transform = "";
       drawerEl.style.transition = drawerEl.style.backdropFilter = drawerEl.style.background = "";
     };
@@ -98,7 +111,7 @@
   const NAV_ITEMS = ["sessions", "projects", "lineage", "sched", "bookmarks", "ext", "caps", "usage", "help", "changelog"];          // 侧栏「去哪」里能放的；设置走底部账户行
   var curPage = null;   // var：openSession 在启动早期就会调 closePage，别撞上 let 的暂时性死区
   // 轮询（下载进度、配对状态…）只在那一页开着时继续：整页关了、换页了就停
-  function pageOn(name) { return name === "settings" ? setOpen : curPage === name && !$("pages").classList.contains("hidden"); }
+  function pageOn(name) { return !document.hidden && (name === "settings" ? setOpen : !setOpen && curPage === name && !$("pages").classList.contains("hidden")); }
   (function () { try { const p = JSON.parse(localStorage.getItem("cc.navPins")); if (Array.isArray(p) && !localStorage.getItem("cc.navPinsV2")) { localStorage.setItem("cc.navPins", JSON.stringify([...new Set([...p.filter((k) => k !== "ext"), "projects", "sched"])])); } localStorage.setItem("cc.navPinsV2", "1"); } catch {} })();
   // 0.4.10 加了「脉络」：已有的固定项里补上它（只补一次，用户之后取消了不再加回来）
   (function () { try { const p = JSON.parse(localStorage.getItem("cc.navPins")); if (Array.isArray(p) && !localStorage.getItem("cc.navPinsV3") && !p.includes("lineage")) localStorage.setItem("cc.navPins", JSON.stringify([...p, "lineage"])); localStorage.setItem("cc.navPinsV3", "1"); } catch {} })();
@@ -106,11 +119,42 @@
   const navPins = () => { const p = uiGet("navPins", "cc.navPins"); if (Array.isArray(p)) return NAV_ITEMS.filter((k) => p.includes(k)); return ["sessions", "projects", "lineage", "sched"]; };
   document.addEventListener("cc:ui", (e) => { if (e.detail.key === "navPins") renderSideNav(); });
   var navEdit = false;
+  let sidePressing = false, sidePressT = 0, sidePendNav = false, sidePendRecent = false;
+  const flushSidePending = () => {
+    if (sidePressing || (!sidePendNav && !sidePendRecent)) return;
+    const dn = sidePendNav, dr = sidePendRecent;
+    sidePendNav = sidePendRecent = false;
+    if (dn) renderSideNav();
+    if (dr) renderSideRecent();
+  };
+  const endSidePress = (delay = 0) => {
+    if (!sidePressing) return;
+    clearTimeout(sidePressT);
+    if (delay > 0) {
+      sidePressT = setTimeout(() => endSidePress(0), delay);
+      return;
+    }
+    sidePressing = false;
+    sidePressT = 0;
+    if (sidePendNav || sidePendRecent) setTimeout(flushSidePending, 0);
+  };
+  const sideScrollEl = $("side-scroll");
+  if (sideScrollEl) {
+    sideScrollEl.addEventListener("pointerdown", () => {
+      sidePressing = true;
+      clearTimeout(sidePressT);
+      sidePressT = setTimeout(() => endSidePress(0), 600);
+    }, { capture: true, passive: true });
+    sideScrollEl.addEventListener("click", () => { if (sidePressing) endSidePress(0); }, { capture: true, passive: true });
+    addEventListener("pointerup", () => endSidePress(80), { capture: true, passive: true });
+    addEventListener("pointercancel", () => endSidePress(0), { capture: true, passive: true });
+  }
   function renderSideNav() {
     const nav = $("side-nav"); if (!nav) return;
+    renderWebToolNav();
     const pins = navPins(), more = localStorage.getItem("cc.navMore") === "1";
     const ico = (k) => `<svg viewBox="0 0 24 24">${PAGES[k].icon}</svg>`;
-    const live = srv.runs.filter((x) => !x.idle).length;
+    const live = liveSessCount();
     const badge = (k) => k === "sessions" && live ? `<span class="nav-badge"><i></i>${esc(t("{n} 个在跑", { n: live }))}</span>` : "";
     const item = (k) => `<button class="nav-item${curPage === k || (!curPage && !setOpen && k === "sessions") ? " on" : ""}" data-page="${k}">${ico(k)}<span>${esc(t(PAGES[k].name))}</span>${badge(k)}</button>`;
     let h = pins.map(item).join("");
@@ -122,7 +166,10 @@
       else h += rest.map(item).join("") + `<button class="nav-edit" data-nav="edit">${esc(t("自定常驻项…"))}</button>`;
       h += "</div>";
     }
-    nav.innerHTML = h;
+    if (nav._html !== h) {
+      if (sidePressing) sidePendNav = true;
+      else { nav._html = h; nav.innerHTML = h; }
+    }
     $("side-acct")?.classList.toggle("on", !!setOpen);
   }
   $("side-nav").addEventListener("click", (e) => {
@@ -196,13 +243,16 @@
     $("acct-sub").textContent = provName(s);
     paintProf();
     if (s.product) $("side-title").textContent = s.product;
+    // 登录与否先用 /api/status 的 auth 定（退出登录后菜单马上换回「登录账户」）；
+    // 邮箱和额度再问 /api/login/status。问不出（unknown）时不动上次的判断（0.6.9 审计 195-G.3）
+    if (s.keyMode === "login" && s.auth && !s.auth.unknown) acctLogged = !!s.auth.loggedIn;
     // 官方账户：名字换成登录邮箱（问一次，之后十分钟内沿用）
     if (s.keyMode === "login" && Date.now() - acctEmailAt > 600000) {
       acctEmailAt = Date.now();
       api("/api/login/status").then((st) => {
         const wk = st && st.limits && st.limits.sevenDay ? Math.round(st.limits.sevenDay.used) : null;
         if (!st) return;
-        acctLogged = !!st.loggedIn;
+        if (!st.unknown) acctLogged = !!st.loggedIn;   // 问不出时别把上次的「已登录」翻成未登录
         const em = st.loggedIn ? st.email || acctEmail : "";
         if (em !== acctEmail || wk !== acctWeek) { acctEmail = em; acctWeek = wk; paintAcct(s); }
       }).catch(() => {});
@@ -250,6 +300,7 @@
   const CHECK = '<path d="M5 12l5 5 9-10"/>';
   // 「能看图」标记（多模态）：图片框 + 山 + 太阳，不用 emoji
   const MM_IMG = () => `<svg class="mm-img" viewBox="0 0 24 24" role="img" aria-label="${esc(t("能看图"))}"><title>${esc(t("能看图"))}</title><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M20.5 15.5l-4.5-4.5-8.5 8"/></svg>`;
+  const selectionChangesFromUser = new WeakSet();
   function selMenu(sel) {
     const items = [];
     for (const n of sel.children) {
@@ -282,7 +333,9 @@
       if (o.selected) return;
       sel.value = o.value;
       sel.dispatchEvent(new Event("input", { bubbles: true }));
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      const change = new Event("change", { bubbles: true });
+      if (e.isTrusted) selectionChangesFromUser.add(change);
+      sel.dispatchEvent(change);
     });
   }
   // 捕获阶段拦住：mousedown / 触摸的 pointerdown 不让系统选择器弹出，click 打开我们的菜单；回车 / 空格同样打开。
@@ -341,13 +394,21 @@
   function folds() { return sideFold ||= new Set((() => { try { return JSON.parse(localStorage.getItem("cc.sideFold") || "[]"); } catch { return []; } })()); }
   function renderSideRecent() {
     const box = $("side-recent"); if (!box) return;
-    // 杂项不进侧栏（正开着的那个除外），在「对话」整页最后一组
-    const list = (state.sessions || []).filter((x) => !x.misc || x.id === view.sessionId);
     const live = new Set(srv.runs.filter((x) => !x.idle).map((x) => x.sessionId).filter(Boolean));
     const ask = new Set(srv.runs.filter((x) => x.perms && x.perms.length).map((x) => x.sessionId).filter(Boolean));
     const intr = new Set((srv.intr || []).map((x) => x.sessionId).filter(Boolean));
+    // 只剩后台任务在跑的：会话页标「后台任务在跑」、算进「在跑」，侧栏也给个不闪的点，同一口径（#172-4）
+    const idle = new Set(srv.runs.filter((x) => x.idle).map((x) => x.sessionId).filter(Boolean));
+    const dr = draftsElsewhere();
+    // 杂项不进侧栏，在「对话」整页最后一组；但正开着的、置顶的、在跑 / 等确认 / 中断了的照常列出——
+    // 被 AI 归进杂项的会话，用户置顶了或正在跑，从侧栏消失只会让人找不着（群反馈：置顶的在跑会话点一下就不见了）
+    // 定时任务跑出来的会话同理：在「定时任务」页和「对话」页的定时任务筛选里看，不占侧栏
+    const sched = schedSids();
+    const list = (state.sessions || []).filter((x) => (!x.misc && !sched.has(x.id)) || x.pinned || x.id === view.sessionId || live.has(x.id) || ask.has(x.id) || intr.has(x.id));
     const d0 = new Date(); d0.setHours(0, 0, 0, 0);
-    const t0 = d0.getTime(), y0 = t0 - 86400000;
+    // 昨天按本地日历往前一天；拿 86400000 减，夏令时切换那天会少 / 多一小时，边界算错（0.6.10 审计 197-5.12）
+    const yd = new Date(d0); yd.setDate(yd.getDate() - 1);
+    const t0 = d0.getTime(), y0 = yd.getTime();
     const groups = [[t("置顶"), list.filter((x) => x.pinned), "pin"], [t("今天"), [], "today"], [t("昨天"), [], "yday"], [t("更早"), [], "older"]];
     for (const x of list) if (!x.pinned) groups[x.mtime >= t0 ? 1 : x.mtime >= y0 ? 2 : 3][1].push(x);
     const more = groups[3][1].length > RECENT_MAX;
@@ -355,8 +416,10 @@
     const cur = view.sessionId && list.find((x) => x.id === view.sessionId);
     if (cur && cur.title && cur.title !== view.title) view.title = cur.title;
     paintTitle();   // 顶栏状态行后面的档号 / 日期也跟着会话列表变
-    const row = (x) => `<button class="sr-item${x.id === view.sessionId ? " on" : ""}" data-sid="${esc(x.id)}" title="${esc(x.title)}">${ask.has(x.id) ? '<i class="sr-dot ask"></i>' : live.has(x.id) ? '<i class="sr-dot"></i>' : intr.has(x.id) ? `<i class="sr-dot intr" title="${esc(t("已中断"))}"></i>` : ""}<span>${esc(x.title)}</span></button>`;
-    box.innerHTML = list.length
+    const row = (x) => `<button class="sr-item${x.id === view.sessionId ? " on" : ""}" data-sid="${esc(x.id)}" title="${esc(x.title)}">${ask.has(x.id) ? '<i class="sr-dot ask"></i>' : live.has(x.id) ? '<i class="sr-dot"></i>' : intr.has(x.id) ? `<i class="sr-dot intr" title="${esc(t("已中断"))}"></i>` : idle.has(x.id) ? `<i class="sr-dot idle" title="${esc(t("后台任务在跑"))}"></i>` : ""}<span>${esc(x.title)}</span></button>`;
+    // 没建会话的草稿入口（#172）：停在确认卡上的、排着的、待重发的，会话列表里都没有，统一从这里进
+    const drafts = dr.n ? `<button class="sr-item sr-drafts" data-drafts>${dr.ask ? '<i class="sr-dot ask"></i>' : dr.live ? '<i class="sr-dot"></i>' : '<i class="sr-dot intr"></i>'}<span>${esc(t("未保存的新对话"))}</span><em>${dr.n}</em></button>` : "";
+    const html = drafts + (list.length
       ? groups.filter(([, l]) => l.length).map(([g, l, k]) => {
           // 分组可以收起：点标题切换，收起时标出有几个；记在本机
           const shut = folds().has(k);
@@ -364,7 +427,11 @@
             + (shut ? "" : l.map(row).join("") + (k === "older" && more ? `<button class="sr-all" data-all>${esc(t("全部对话"))}</button>` : ""));
         }).join("")
         + `<div class="sr-hint">${esc(t("长按会话：置顶、重命名、导出、删除"))}</div>`
-      : `<div class="sr-empty">${esc(t("还没有历史会话。"))}</div>`;
+      : `<div class="sr-empty">${esc(state.sessErr ? t("会话列表没读到：{msg}", { msg: state.sessErr }) : t("还没有历史会话。"))}</div>`);
+    if (box._html === html) return;
+    if (sidePressing) { sidePendRecent = true; return; }
+    box._html = html;
+    box.innerHTML = html;
   }
   $("side-scroll").addEventListener("scroll", (e) => e.target.classList.toggle("scrolled", e.target.scrollTop > 2), { passive: true });
   $("side-recent").addEventListener("click", (e) => {
@@ -378,6 +445,7 @@
       try { localStorage.setItem("cc.sideFold", JSON.stringify([...folds()])); } catch {}
       return renderSideRecent();
     }
+    if (e.target.closest("[data-drafts]")) { closeDrawer(); openSession(null); view.adoptDrafts = true; return; }   // 重连后的 hello 把它们全部认回新对话页
     const it = e.target.closest("[data-sid]"); if (!it) return;
     goSession(it.dataset.sid);
   });
@@ -392,7 +460,7 @@
     popMenu(anchor, [
       { label: x.pinned ? t("取消置顶") : t("置顶"), icon: SM.pin, fn: () => post(`/api/session/${encodeURIComponent(id)}/pin`, { pin: !x.pinned }).then(reload, (e) => toast(e.message, true)) },
       { label: t("移到项目…"), icon: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', fn: () => moveToProject(id, anchor) },
-      { label: t("重命名"), icon: SM.edit, fn: () => { const n = prompt(t("新的会话名称"), x.title || ""); if (n) post(`/api/session/${encodeURIComponent(id)}/rename`, { title: n }).then(reload, (e) => toast(e.message, true)); } },
+      { label: t("重命名"), icon: SM.edit, fn: () => { const n = prompt(t("新的会话名称"), x.title || ""); if (n) post(`/api/session/${encodeURIComponent(id)}/rename`, { title: n }).then(() => { if (id === view.sessionId) { view.title = n; paintTitle(); } reload(); }, (e) => toast(e.message, true)); } },
       { label: t("脉络"), icon: SM.lineage, fn: () => lineageMenu(id, anchor) },
       { label: x.misc ? t("移出杂项") : t("归入杂项"), icon: SM.tray, fn: () => post("/api/archive/misc", { session: id, misc: !x.misc }).then(reload, (e) => toast(e.message, true)) },
       { label: t("导出"), icon: SM.export, fn: async () => {
@@ -436,7 +504,9 @@
       const last = r.volumes[r.volumes.length - 1], n = last.chapters[last.chapters.length - 1];
       const title = prompt(t("新的题名"), last.title || "");
       if (!title) return;
-      post("/api/archive", { session: id, title, chapter: n }).then(() => loadSessions(), (e) => toast((e.body && e.body.errors || [e.message]).join("；"), true));
+      // same 要原样带上：不带的话同一卷「同一件事」的标记丢了，下次刷新会被拆成两卷（0.6.9 审计 195-K.3）
+      const same = !!r.chapters?.[n - 1]?.same;
+      post("/api/archive", { session: id, title, chapter: n, same }).then(() => loadSessions(), (e) => toast((e.body && e.body.errors || [e.message]).join("；"), true));
     } });
     // 从脉络页（手机树）点开的：已经在脉络里，换成汇合 / 分叉 / 补记这几项
     if (more) items.push(...more); else items.push({ label: t("在脉络中查看"), icon: SM.lineage, fn: () => { closeDrawer(); openLineage(id); } });
@@ -445,15 +515,14 @@
   // 账户菜单：常用的在上，不可逆的放最下
   function acctMenu() {
     const st = state.serverStatus || {};
-    // 更新直达设置里的「更新」类目；有东西可下 / 可装就在右边标出来（状态是上次取的，顺手再取一次给下回用）
-    const pend = (lastUpd.items || []).filter((it) => it.state === "available" || it.state === "ready").length;
-    loadUpd();
+    const updLabel = () => { const n = (lastUpd.items || []).filter((it) => it.state === "available" || it.state === "ready").length; return n ? t("有 {n} 项可更新", { n }) : ""; };
+    const updateItem = { label: t("更新"), icon: SM.update, small: updLabel(), fn: () => openPage("settings", "update") };
     const items = [
       { label: t("设置"), icon: PAGES.settings.icon, fn: () => openPage("settings") },
       { label: t("头像与昵称"), icon: SM.edit, fn: () => openPage("settings", "general") },
       { label: t("切换接口 / 账户"), icon: SM.swap, fn: () => openPage("settings", "provider") },
       { label: t("用量"), icon: PAGES.usage.icon, fn: () => openPage("usage") },
-      { label: t("更新"), icon: SM.update, small: pend ? t("有 {n} 项可更新", { n: pend }) : "", fn: () => openPage("settings", "update") },
+      updateItem,
       "hr",
       { label: t("帮助"), icon: PAGES.help.icon, fn: () => openPage("help") },
       { label: t("更新日志"), icon: PAGES.changelog.icon, fn: () => openPage("changelog") },
@@ -465,12 +534,31 @@
       if (!confirm(t("退出这台设备上的 Claude 账户登录？"))) return;
       const r = await post("/api/login/logout").catch((e) => ({ ok: false, output: e.message }));
       toast(r.ok ? t("已退出登录") : t("退出失败：{msg}", { msg: r.output || r.message || "" }), !r.ok);
+      // 立刻换成「登录账户」并同步清理额度与设置页卡片（0.6.9 审计 195-G.3）
+      if (r.ok) { acctLogged = false; acctEmail = ""; acctWeek = null; }
       acctEmailAt = 0;
       refreshStatus();
+      if (r.ok) {
+        if (typeof qbLoad === "function") qbLoad();
+        if (typeof loadQuota === "function") loadQuota().catch(() => {});
+        if (state.provView && typeof renderProvCard === "function") renderProvCard();
+      }
     } });
     else if (st.keyMode === "login" && acctLogged === false) items.push("hr", { label: t("登录账户"), icon: SM.swap, fn: () => openPage("settings", "provider") });
     if (st.keyMode === "login") { acctEmailAt = 0; paintAcct(st); }
-    popMenu($("side-acct"), items, "up");
+    const anchor = $("side-acct"), menu = popMenu(anchor, items, "up");
+    if (!menu) return;
+    const paintUpdBadge = () => {
+      if (OV.at(anchor) !== menu) return;
+      const row = menu.querySelector(`[data-i="${items.indexOf(updateItem)}"]`);
+      if (!row) return;
+      const text = updLabel();
+      let badge = row.querySelector("small");
+      if (!text) { badge?.remove(); return; }
+      if (!badge) { badge = document.createElement("small"); row.appendChild(badge); }
+      badge.textContent = text;
+    };
+    readUpdateStatus().then(paintUpdBadge).catch(() => {});
   }
 
   // ══ 项目与定时任务（照稿）════════════════════════════════════════
@@ -506,21 +594,45 @@
     for (const p of PJ.list) { const r = normPath(p.path); if ((c === r || c.startsWith(r + "/")) && (!best || r.length > normPath(best.path).length)) best = p; }
     return best;
   }
-  function pjMark(p) { return `<span class="pj-mark"><i style="background:${esc(p.color || "var(--accent)")}"></i>${esc(p.name)}</span>`; }
-  function pjOfSession(id) { const s = (state.sessions || []).find((x) => x.id === id); return s ? pjOfCwd(s.cwd) : null; }
+  // 颜色要进 style 属性：只认 #rrggbb，其余当没设（0.6.9 审计 196-前端注入.8；esc 挡不住 `;`）
+  function pjMark(p) {
+    const c = /^#[0-9a-f]{6}$/i.test(p.color || "") ? p.color : "var(--accent)";
+    return `<span class="pj-mark"><i style="background:${c}"></i>${esc(p.name)}</span>`;
+  }
+  function pjOfSession(id) {
+    const s = (state.sessions || []).find((x) => x.id === id);
+    // 旧会话不在最近 150 条里：当前会话用历史接口带回来的 cwd 认项目（0.6.9 审计 196-显示.3）
+    return pjOfCwd(s ? s.cwd : (id && id === view.sessionId ? view.cwd : ""));
+  }
   // 项目颜色要进 style 属性：载入时只认 #rrggbb，其余当没设（审查 10-30 第九份 前端低2）
   async function loadProjects() {
-    try { const r = await api("/api/projects"); PJ.list = (r.projects || []).map((p) => (/^#[0-9a-f]{6}$/i.test(p.color || "") ? p : { ...p, color: "" })); PJ.colors = r.colors || []; PJ.ws = r.workspace || ""; PJ.loaded = true; PJ.err = ""; }
-    catch (e) { PJ.err = e.message || "?"; if (curPage === "projects" && !PJ.cur) renderProjects(); return; }   // 有缓存也重画：顶上要标出刷新失败（#49 P2-9）
+    const ok = latest("projects");
+    try {
+      const r = await api("/api/projects");
+      if (!ok()) return;
+      PJ.list = (r.projects || []).map((p) => (/^#[0-9a-f]{6}$/i.test(p.color || "") ? p : { ...p, color: "" })); PJ.colors = r.colors || []; PJ.ws = r.workspace || ""; PJ.loaded = true; PJ.err = "";
+    }
+    catch (e) { if (!ok()) return; PJ.err = e.message || "?"; if (curPage === "projects" && !PJ.cur) renderProjects(); return; }   // 有缓存也重画：顶上要标出刷新失败（#49 P2-9）
     paintProjChip();
     if (curPage === "projects") renderProjects();
     if (curPage === "sessions") renderSessions();
   }
-  async function loadSched() {
-    try { SC.data = await api("/api/sched"); SC.err = ""; } catch (e) { SC.err = e.message || "?"; if (curPage === "sched" && !SC.cur) renderSched(); return; }
-    if (curPage === "sched") renderSched();
-    if (curPage === "projects" && PJ.cur) renderProjects();
+  let schedRevision = 0;
+  function loadSched(changed = false) {
+    if (changed) { schedRevision++; latest("sched"); }
+    const rev = schedRevision;
+    return viewRead("sched-list", rev, () => rev === schedRevision, readSched);
+  }
+  async function readSched() {
+    const ok = latest("sched");   // 写后或事件刷新使旧快照失效（195-BB.4）
+    let r;
+    try { r = await api("/api/sched"); } catch (e) { if (!ok()) return; SC.err = e.message || "?"; if (pageVisible("sched") && !SC.cur) renderSched(); return; }
+    if (!ok()) return;
+    SC.data = r; SC.err = "";
+    if (pageVisible("sched")) renderSched();
+    if (pageVisible("projects") && PJ.cur) renderProjects();
     if (curPage === "sessions") renderSessions();
+    renderSideRecent();   // 侧栏要按定时任务的会话号过滤：任务列表晚到时补画一次
   }
   function schedSids() { return new Set((SC.data && SC.data.sids) || []); }
 
@@ -528,12 +640,15 @@
   const p2 = (n) => String(n).padStart(2, "0");
   // 星期名跟界面语言走（Intl）：WD()[0] 是周日；dayShort(1..7) 给「每周一、三」和选日按钮用（中文去掉「周」字）
   const WD = () => [0, 1, 2, 3, 4, 5, 6].map((d) => new Date(2024, 0, 7 + d).toLocaleDateString(I18N.lang, { weekday: "short" }));
-  const dayShort = (d) => { const n = WD()[d % 7]; return /^zh/.test(I18N.lang) ? n.replace(/^(周|星期)/, "") : n; };
+  // zh-Hant 的 Intl 星期名是「週一」，模板已经带「每週」：不去掉这个「週」就会显示成「每週週一」（0.6.9 审计 195-L.8）
+  const dayShort = (d) => { const n = WD()[d % 7]; return /^zh/.test(I18N.lang) ? n.replace(/^(周|週|星期)/, "") : n; };
   function whenText(ms) {
     if (!ms) return "—";
     const d = new Date(ms), hm = p2(d.getHours()) + ":" + p2(d.getMinutes());
     const d0 = new Date(); d0.setHours(0, 0, 0, 0);
-    const diff = Math.floor((ms - d0.getTime()) / 864e5);
+    // 按本地日历日比：夏令时切换那天一天不是 24 小时，除毫秒会把「明天」算成后天（0.6.10 审计 197-5.12）
+    const dd = new Date(ms); dd.setHours(0, 0, 0, 0);
+    const diff = Math.round((dd.getTime() - d0.getTime()) / 864e5);
     if (diff === 0) return t("今天 {t}", { t: hm });
     if (diff === 1) return t("明天 {t}", { t: hm });
     if (diff === -1) return t("昨天 {t}", { t: hm });

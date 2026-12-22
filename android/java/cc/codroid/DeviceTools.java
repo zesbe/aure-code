@@ -53,34 +53,39 @@ final class DeviceTools {
     static final String CH = "agent";
     static final String[] BASIC = {"device_status", "notify", "clipboard_read", "clipboard_write", "open", "share_file", "app_list"};
     static final String[] SCREEN = {"screen_read", "screen_tap", "screen_swipe", "screen_type", "screen_key", "screenshot"};
-    private static int noteId = 600;
+    private static final java.util.concurrent.atomic.AtomicInteger noteId = new java.util.concurrent.atomic.AtomicInteger(600);
 
-    /** 用户在原生对话框里确认过开读屏（MainActivity.confirmA11y） */
-    static void a11yConfirmed(Context c, String mode, boolean on) {
-        SharedPreferences.Editor e = sp(c).edit();
-        if (on) e.putBoolean("on", true);
-        if (mode.equals("auto") || mode.equals("on")) { procOk = true; e.putBoolean("a11yOk", true).putString("a11y", mode); }
-        e.commit();
+    /** 用户在原生对话框里确认过开读屏（MainActivity.confirmA11y）。总开关和读屏模式存在 Consent 里（锁屏签名），
+     *  不再是同 uid 脚本改一下 prefs 就能伪造的明文（11-03 审查 H-2） */
+    static void a11yConfirmed(Context c, String mode, boolean on, String pageVisit) {
+        if (on) Consent.grant(c, Consent.DEV_ON, "1", pageVisit);
+        if (mode.equals("auto") || mode.equals("on")) Consent.grant(c, Consent.DEV_A11Y, mode, pageVisit);
         if (mode.equals("on")) new Thread(() -> A11y.enable(c, 4000)).start();
     }
-    /** 「用时自动开」模式下，这次应用进程里用户点过头没有（审查 v0513b 低-20）：以前确认一次就永久有效，
-     *  之后任何会话（包括被网页、文件内容带偏的）都能随时读别的应用的屏幕、替你点按。现在应用每次重新启动后，第一次读屏再问一句；
-     *  「常开」是用户明确选的，不再问 */
-    private static volatile boolean procOk;
-    private static SharedPreferences sp(Context c) { return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE); }
-    private static boolean isScreen(String t) { for (String s : SCREEN) if (s.equals(t)) return true; return false; }
+    static boolean on(Context c) { return Consent.on(c, Consent.DEV_ON); }
+    /** 读屏模式：off / auto（用时自动开）/ on（常开） */
+    static String a11yMode(Context c) {
+        String m = Consent.get(c, Consent.DEV_A11Y);
+        return "auto".equals(m) || "on".equals(m) ? m : "off";
+    }
+    /** 屏幕类工具现在能不能用（总开关、读屏模式、单个工具都开着）。Priv 据此决定要不要先问这个会话（11-03 审查 M-6） */
+    static boolean screenReady(Context c, String tool) {
+        return isScreen(tool) && on(c) && !"off".equals(a11yMode(c)) && !sp(c).getStringSet("off", new HashSet<>()).contains(tool);
+    }
+    static SharedPreferences sp(Context c) { return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE); }
+    static boolean isScreen(String t) { for (String s : SCREEN) if (s.equals(t)) return true; return false; }
     private static boolean known(String t) { for (String s : BASIC) if (s.equals(t)) return true; return isScreen(t); }
 
     // ── 设置 ─────────────────────────────────────────────────────────────
     static JSONObject status(Context c) throws Exception {
         SharedPreferences p = sp(c);
         Set<String> off = p.getStringSet("off", new HashSet<>());
-        String mode = p.getString("a11y", "off");
+        String mode = a11yMode(c);
         JSONArray tools = new JSONArray();
         for (String s : BASIC) tools.put(new JSONObject().put("name", s).put("enabled", !off.contains(s)));
         for (String s : SCREEN) tools.put(new JSONObject().put("name", s).put("enabled", !off.contains(s)).put("screen", true));
         return new JSONObject().put("ok", true)
-            .put("on", p.getBoolean("on", false))
+            .put("on", on(c))
             .put("tools", tools)
             .put("a11y", new JSONObject()
                 .put("mode", mode)
@@ -93,8 +98,8 @@ final class DeviceTools {
     static JSONObject set(Context c, JSONObject r) throws Exception {
         SharedPreferences.Editor e = sp(c).edit();
         // 打开总开关同样要用户在原生对话框里点头（这条设置经网关谁都能发，被带偏的模型、混进来的脚本都行）
-        boolean askOn = r.has("on") && r.getBoolean("on") && !sp(c).getBoolean("on", false);
-        if (r.has("on") && !askOn) e.putBoolean("on", r.getBoolean("on"));
+        boolean askOn = r.has("on") && r.getBoolean("on") && !on(c);
+        if (r.has("on") && !r.getBoolean("on")) Consent.revoke(c, Consent.DEV_ON);
         if (r.has("tool") && known(r.getString("tool"))) {
             Set<String> off = new HashSet<>(sp(c).getStringSet("off", new HashSet<>()));
             if (r.optBoolean("enabled", true)) off.remove(r.getString("tool")); else off.add(r.getString("tool"));
@@ -104,12 +109,17 @@ final class DeviceTools {
         String mode = r.optString("a11y", "");
         // 读屏切到「用时自动开」或「常开」：每次都要用户在原生对话框里点头（审查 v0.5.9 B4；10-31 复核：以前点过一次就永久免问，
         // 之后谁发一条 dev_set 都能静默切到常开）。这条设置能经网关改，被带偏的模型也改得了；对话框只能在 App 前台弹，后台发起的直接没下文
-        boolean ask = (mode.equals("auto") || mode.equals("on")) && !mode.equals(sp(c).getString("a11y", "off"));
+        boolean ask = (mode.equals("auto") || mode.equals("on")) && !mode.equals(a11yMode(c));
+        if ((ask || askOn) && !Priv.foreground()) {
+            return status(c).put("ok", false).put("message", Tr.t("请先把 cccodroid 切到前台"));
+        }
         if (ask || askOn) {
+            String pageVisit = PageConsent.consume(c, r.optString("pageTicket"), "dev_set", (askOn ? "1" : "0") + ":" + (ask ? mode : ""));
             try { c.startActivity(MainActivity.internal(c, MainActivity.ACTION_A11Y_OK).putExtra("mode", ask ? mode : "").putExtra("on", askOn)
+                .putExtra("pageVisit", pageVisit)
                 .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Exception ignored) {}
         }
-        if (!ask && (mode.equals("off") || mode.equals("auto") || mode.equals("on"))) e.putString("a11y", mode);
+        if (mode.equals("off")) Consent.revoke(c, Consent.DEV_A11Y);
         e.commit();
         JSONObject res = status(c);
         if (ask || askOn) { res.put("message", Tr.t("请在弹出的对话框里确认")); return res; }
@@ -126,18 +136,15 @@ final class DeviceTools {
         if (a == null) a = new JSONObject();
         try {
             SharedPreferences p = sp(c);
-            if (!p.getBoolean("on", false)) return fail(Tr.t("用户在设置里关掉了设备工具"));
+            if (!on(c)) return fail(Tr.t("用户在设置里关掉了设备工具"));
             if (!known(tool)) return fail(Tr.t("没有这个设备工具：") + tool);
             if (p.getStringSet("off", new HashSet<>()).contains(tool)) return fail(Tr.t("用户在设置里关掉了这个工具：") + tool);
             if (isScreen(tool)) {
                 // 正在问用户要不要放行一条特权命令：这会儿不许动屏幕，免得替用户点了「允许」
                 if (Priv.asking() || MainActivity.guarding()) return fail(Tr.t("cccodroid 正在等用户确认一条特权命令，这会儿不能操作屏幕，稍后再试"));
-                if ("off".equals(p.getString("a11y", "off")))
+                if ("off".equals(a11yMode(c)))
                     return fail(Tr.t("读屏 / 点按没开：用户要在 设置 → 设备工具 里把「无障碍」改成「用时自动开」或「常开」"));
-                if ("auto".equals(p.getString("a11y", "off")) && !procOk) {
-                    try { c.startActivity(MainActivity.internal(c, MainActivity.ACTION_A11Y_OK).putExtra("mode", "auto").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Exception ignored) {}
-                    return fail(Tr.t("要先在 cccodroid 里确认允许读屏 / 点按（应用重新启动后第一次用要确认一次）。用户点了「允许」之后再试"));
-                }
+                // 每个会话第一次用屏幕类工具要用户点头：在 Priv 的 dev 分支里问（11-03 审查 M-6），这里只会是问过之后进来的
                 String why = A11y.enable(c, 4000);
                 if (why != null) return fail(why);
             }
@@ -151,10 +158,17 @@ final class DeviceTools {
                 case "share_file": return shareFile(c, a);
                 case "app_list": return appList(c, a);
                 case "screen_read": return A11y.read(a.optBoolean("all", false));
-                case "screen_tap": return A11y.tap(a);
-                case "screen_swipe": return A11y.swipe(a);
-                case "screen_type": return A11y.type(a);
-                case "screen_key": return A11y.key(a);
+                case "screen_tap": case "screen_swipe": case "screen_type": case "screen_key": {
+                    // 做完默认等界面静下来、带上新屏幕（read=false 不带）：省掉模型「做完再读一次」那一回合
+                    boolean rd = a.optBoolean("read", true);
+                    int before = rd ? A11y.arm() : 0;
+                    JSONObject res;
+                    try {
+                        res = tool.equals("screen_tap") ? A11y.tap(a) : tool.equals("screen_swipe") ? A11y.swipe(a)
+                            : tool.equals("screen_type") ? A11y.type(a) : A11y.key(a);
+                    } catch (Throwable t) { if (rd) A11y.disarm(); throw t; }
+                    return rd ? A11y.withScreen(res, before) : res;
+                }
                 case "screenshot": return A11y.screenshot(c);
             }
             return fail(tool);
@@ -165,7 +179,7 @@ final class DeviceTools {
     }
 
     // ── 各个工具 ─────────────────────────────────────────────────────────
-    private static JSONObject deviceStatus(Context c) throws Exception {
+    static JSONObject deviceStatus(Context c) throws Exception {
         JSONObject r = new JSONObject().put("ok", true);
         Intent bat = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (bat != null) {
@@ -187,14 +201,14 @@ final class DeviceTools {
             .put("metered", cm.isActiveNetworkMetered()));
         PowerManager pm = c.getSystemService(PowerManager.class);
         r.put("screen_on", pm.isInteractive()).put("power_save", pm.isPowerSaveMode());
-        r.put("app_in_foreground", MainActivity.visible);
+        r.put("app_in_foreground", MainActivity.appForeground());
         JSONObject st = new JSONObject();
         for (String[] d : new String[][]{{"app", c.getFilesDir().getPath()}, {"shared", "/sdcard"}}) {
             try { StatFs fs = new StatFs(d[1]); st.put(d[0] + "_free_gb", Math.round(fs.getAvailableBytes() / 1e8) / 10.0); } catch (Exception ignored) {}
         }
         r.put("storage", st);
         r.put("device", Build.MANUFACTURER + " " + Build.MODEL).put("android", Build.VERSION.RELEASE).put("sdk", Build.VERSION.SDK_INT);
-        r.put("accessibility", A11y.self != null ? "connected" : sp(c).getString("a11y", "off"));
+        r.put("accessibility", A11y.self != null ? "connected" : a11yMode(c));
         return r;
     }
 
@@ -204,15 +218,33 @@ final class DeviceTools {
             nm.createNotificationChannel(new NotificationChannel(CH, Tr.t("Claude 发的通知"), NotificationManager.IMPORTANCE_DEFAULT));
     }
 
+    /** 通知到底能不能出现在通知栏：系统总开关关掉、或这个渠道被用户关成 IMPORTANCE_NONE 时，
+     *  notify() 不抛异常、只是静默不显示（BUG-A04） */
+    static boolean notifyUsable(boolean enabled, int channelImportance) {
+        return enabled && channelImportance != NotificationManager.IMPORTANCE_NONE;
+    }
+
+    /** 统一的通知投递前检查：能用回 null，否则回一条给调用方的失败结果（不自动改系统设置 / 通知权限） */
+    private static JSONObject notifyBlocked(Context c) throws Exception {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        NotificationChannel ch = nm.getNotificationChannel(CH);
+        int importance = ch == null ? NotificationManager.IMPORTANCE_DEFAULT : ch.getImportance();
+        if (notifyUsable(nm.areNotificationsEnabled(), importance)) return null;
+        if (importance == NotificationManager.IMPORTANCE_NONE && nm.areNotificationsEnabled())
+            return fail(Tr.t("系统设置里关掉了「Claude 发的通知」这个通知类别"));
+        return fail(Tr.t("系统设置里关掉了本应用的通知"));
+    }
+
     private static JSONObject notify(Context c, JSONObject a) throws Exception {
         String title = a.optString("title", "").trim(), text = a.optString("text", "").trim();
         if (title.isEmpty() && text.isEmpty()) return fail(Tr.t("title 和 text 至少给一个"));
         channel(c);
+        JSONObject blocked = notifyBlocked(c);
+        if (blocked != null) return blocked;
         NotificationManager nm = c.getSystemService(NotificationManager.class);
-        if (!nm.areNotificationsEnabled()) return fail(Tr.t("系统设置里关掉了本应用的通知"));
         PendingIntent pi = PendingIntent.getActivity(c, 60, new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        int id = noteId++;
+        int id = noteId.getAndIncrement();
         nm.notify(id, new Notification.Builder(c, CH)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle(title.isEmpty() ? "Claude" : clip(title, 200))
@@ -231,16 +263,24 @@ final class DeviceTools {
         AtomicReference<T> out = new AtomicReference<>();
         AtomicReference<Exception> err = new AtomicReference<>();
         CountDownLatch done = new CountDownLatch(1);
+        // 0 排着 / 1 已开始 / 2 已作废。超时时还没开始的作废掉（审查 #107 09-013）：以前只是不等了，
+        // 主线程闲下来照样执行，工具已经报了错、剪贴板却在之后被写了
+        java.util.concurrent.atomic.AtomicInteger st = new java.util.concurrent.atomic.AtomicInteger();
         new Handler(Looper.getMainLooper()).post(() -> {
+            if (!st.compareAndSet(0, 1)) return;
             try { out.set(f.call()); } catch (Exception e) { err.set(e); }
             done.countDown();
         });
-        if (!done.await(5, TimeUnit.SECONDS)) throw new Exception("timeout");
+        if (!done.await(5, TimeUnit.SECONDS)) {
+            if (st.compareAndSet(0, 2)) throw new Exception("timeout");
+            // 已经在主线程上跑了：等它跑完，结果照实报
+            if (!done.await(10, TimeUnit.SECONDS)) throw new Exception("timeout");
+        }
         if (err.get() != null) throw err.get();
         return out.get();
     }
 
-    private static JSONObject clipRead(Context c) throws Exception {
+    static JSONObject clipRead(Context c) throws Exception {
         String s = onMain(() -> {
             ClipboardManager cm = c.getSystemService(ClipboardManager.class);
             ClipData d = cm.getPrimaryClip();
@@ -249,11 +289,11 @@ final class DeviceTools {
             return t == null ? "" : t.toString();
         });
         // 安卓 10 起，应用不在前台读不到剪贴板（系统直接给 null）
-        if (s == null) return fail(MainActivity.visible ? Tr.t("剪贴板是空的") : Tr.t("安卓不让后台应用读剪贴板：要读的话，请用户先切回 cccodroid"));
+        if (s == null) return fail(MainActivity.appForeground() ? Tr.t("剪贴板是空的") : Tr.t("安卓不让后台应用读剪贴板：要读的话，请用户先切回 cccodroid"));
         return new JSONObject().put("ok", true).put("text", clip(s, 20000));
     }
 
-    private static JSONObject clipWrite(Context c, JSONObject a) throws Exception {
+    static JSONObject clipWrite(Context c, JSONObject a) throws Exception {
         String text = a.optString("text", "");
         // 剪贴板走 Binder，内容过大系统直接抛异常；也别让一段巨量文字把剪贴板占住（审查 10-30 第九份 安卓低12）
         if (text.length() > 200000) return fail(Tr.f("太长了（{0} 字），剪贴板一次最多放 20 万字", text.length()));
@@ -276,6 +316,80 @@ final class DeviceTools {
         return new JSONObject().put("ok", true).put("apps", out);
     }
 
+    private static boolean isValidPort(String port) {
+        if (port == null || port.isEmpty() || port.length() > 5) return false;
+        int val = 0;
+        for (int i = 0; i < port.length(); i++) {
+            char pc = port.charAt(i);
+            if (pc < '0' || pc > '9') return false;
+            val = val * 10 + (pc - '0');
+        }
+        return val >= 1 && val <= 65535;
+    }
+
+    /** 纯 Java 侧严格校验 http/https 地址（供安卓与桌面 JVM 单元测试共用）：
+     *  禁空白与控制字符、只收 http/https、禁内嵌凭据（user:pass@host）与反斜杠/%编码混淆、要求非空有效主机与合法端口。 */
+    static boolean isSafeHttpUrl(String u) {
+        if (u == null || u.isEmpty()) return false;
+        for (int i = 0; i < u.length(); i++) {
+            char c = u.charAt(i);
+            if (c <= 0x20 || c == 0x7f || Character.isWhitespace(c)) return false;
+        }
+        int sep = u.indexOf("://");
+        if (sep <= 0) return false;
+        String scheme = u.substring(0, sep);
+        if (!("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) return false;
+        int authStart = sep + 3;
+        int authEnd = u.length();
+        for (int i = authStart; i < u.length(); i++) {
+            char c = u.charAt(i);
+            if (c == '/' || c == '?' || c == '#') { authEnd = i; break; }
+            if (c == '\\' || c == '%') return false;
+        }
+        String auth = u.substring(authStart, authEnd);
+        if (auth.isEmpty() || auth.indexOf('@') >= 0) return false;
+        String host;
+        if (auth.charAt(0) == '[') {
+            int rb = auth.indexOf(']');
+            if (rb <= 1) return false;
+            for (int i = 1; i < rb; i++) {
+                char hc = auth.charAt(i);
+                boolean hex = (hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F');
+                if (!hex && hc != ':' && hc != '.') return false;
+            }
+            host = auth.substring(0, rb + 1);
+            if (rb + 1 < auth.length()) {
+                if (auth.charAt(rb + 1) != ':' || !isValidPort(auth.substring(rb + 2))) return false;
+            }
+        } else {
+            int colon = auth.indexOf(':');
+            host = colon >= 0 ? auth.substring(0, colon) : auth;
+            if (colon >= 0 && !isValidPort(auth.substring(colon + 1))) return false;
+        }
+        return !host.isEmpty() && !".".equals(host);
+    }
+
+    /** 严格校验 http/https 地址：禁空白与控制字符、要求非空有效主机、禁内嵌凭据（user:pass@host） */
+    static Uri safeHttpUri(String u) {
+        if (!isSafeHttpUrl(u)) return null;
+        Uri uri = Uri.parse(u);
+        String scheme = uri.getScheme();
+        if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) return null;
+        if (uri.getUserInfo() != null) return null;
+        String auth = uri.getEncodedAuthority();
+        if (auth != null && auth.indexOf('@') >= 0) return null;
+        String host = uri.getHost();
+        if (host == null || host.isEmpty() || ".".equals(host)) return null;
+        return uri;
+    }
+
+    /** 终端 / CLI 桥接（xdg-open / termux-open-url）：严格校验 http / https，走与设备工具同一套前景/通知拉起逻辑 */
+    static JSONObject openUrl(Context c, String u) throws Exception {
+        Uri uri = safeHttpUri(u);
+        if (uri == null) return fail(Tr.t("url 只收 http / https"));
+        return launch(c, new Intent(Intent.ACTION_VIEW, uri), uri.getScheme() + "://" + uri.getHost());
+    }
+
     /** 固定几类「打开并预填」：不收任意 action，免得模型拼出拨打、静默发送之类的东西 */
     private static JSONObject open(Context c, JSONObject a) throws Exception {
         String kind = a.optString("kind");
@@ -283,9 +397,9 @@ final class DeviceTools {
         String what;
         switch (kind) {
             case "url": {
-                String u = a.optString("url");
-                if (!u.matches("(?i)^https?://.+")) return fail(Tr.t("url 只收 http / https"));
-                i = new Intent(Intent.ACTION_VIEW, Uri.parse(u)); what = u; break;
+                Uri uri = safeHttpUri(a.optString("url"));
+                if (uri == null) return fail(Tr.t("url 只收 http / https"));
+                i = new Intent(Intent.ACTION_VIEW, uri); what = uri.getScheme() + "://" + uri.getHost(); break;
             }
             case "map":
                 i = new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(a.optString("query"))));
@@ -343,14 +457,15 @@ final class DeviceTools {
     }
 
     private static JSONObject shareFile(Context c, JSONObject a) throws Exception {
+        if (!Priv.foreground()) return fail(Tr.t("请先把 cccodroid 切到前台"));
         File f = new File(a.optString("path"));
         if (!f.isFile()) return fail(Tr.t("文件不存在：") + f);
-        try { f = Share.shareable(c, f); } catch (Exception e) { return fail(e.getMessage()); }
-        Uri u = Share.uriFor(c, f);
+        Uri u;
+        try { u = Share.shareUri(c, f); f = f.getCanonicalFile(); } catch (Exception e) { return fail(e.getMessage()); }
         if (u == null) return fail(Tr.t("这个文件不能分享：") + f);
         String mime = a.optString("mime", "");
         if (mime.isEmpty()) mime = Share.mimeOf(f);
-        Intent send = new Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, u)
+        Intent send = new Intent(Intent.ACTION_SEND).setType(Share.sendMime(mime)).putExtra(Intent.EXTRA_STREAM, u)
             .putExtra(Intent.EXTRA_SUBJECT, f.getName()).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         send.setClipData(ClipData.newRawUri(f.getName(), u));
         return launch(c, Intent.createChooser(send, f.getName()).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), f.getName());
@@ -361,14 +476,17 @@ final class DeviceTools {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (i.getComponent() == null && i.resolveActivity(c.getPackageManager()) == null && !Intent.ACTION_CHOOSER.equals(i.getAction()))
             return fail(Tr.t("这台设备上没有能处理它的应用"));
-        if (MainActivity.visible || A11y.self != null) {
+        if (MainActivity.appForeground() || A11y.self != null) {
             try { c.startActivity(i); return new JSONObject().put("ok", true).put("shown", "opened"); }
             catch (ActivityNotFoundException e) { return fail(Tr.t("这台设备上没有能处理它的应用")); }
             catch (Exception ignored) { }
         }
         channel(c);
-        PendingIntent pi = PendingIntent.getActivity(c, 700 + (noteId % 50), i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        int id = noteId++;
+        // 通知被系统 / 用户关掉时 notify 不抛异常、只是不显示：以前照样回「已发通知」，用户什么也看不到（BUG-A04）
+        JSONObject blocked = notifyBlocked(c);
+        if (blocked != null) return fail(Tr.t("cccodroid 在后台，安卓不让直接弹出界面；系统里通知又被关掉了，打开请求送不到你面前。请先打开应用再试，或在系统设置里允许通知"));
+        int id = noteId.getAndIncrement();
+        PendingIntent pi = PendingIntent.getActivity(c, 700 + Math.floorMod(id, 50), i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         c.getSystemService(NotificationManager.class).notify(id, new Notification.Builder(c, CH)
             .setSmallIcon(android.R.drawable.ic_menu_send)
             .setContentTitle(Tr.t("Claude 想打开："))

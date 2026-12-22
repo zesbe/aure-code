@@ -17,7 +17,7 @@ window.I18N_LANGS = [
   { code: "ar", name: "العربية", match: ["ar"], dir: "rtl" },
   { code: "ja", name: "日本語", match: ["ja"] },
   { code: "ko", name: "한국어", match: ["ko"] },
-  { code: "id", name: "Bahasa Indonesia", match: ["id", "in"] },
+  { code: "id", name: "Bahasa Indonesia", match: ["id", "in"] },   // 老安卓把印尼语报成 in
   // 待补的语言照这个格式往下加，例如：
   // { code: "de", name: "Deutsch", match: ["de"] },
 ];

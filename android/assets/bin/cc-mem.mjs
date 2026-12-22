@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -36,9 +37,10 @@ function privArgv() {
   const sib = path.join(HERE, "priv.mjs");
   return fs.existsSync(sib) ? [process.execPath, sib] : ["priv"];   // 开发端：PATH 上的 priv
 }
+const SH = fs.existsSync("/system/bin/sh") ? "/system/bin/sh" : "/bin/sh";   // 安卓之外（CI 的 Linux）没有 /system/bin/sh（#113）
 function priv(cmd, timeout = 30000) {
   // 两路合成一路再读：开发端的 rish 客户端会把输出随机拆到 stdout / stderr 两个管道，分开接收各得一半
-  const r = spawnSync("/system/bin/sh", ["-c", `exec "$@" 2>&1`, "sh", ...privArgv(), `{ ${cmd}\n} 2>&1`], { encoding: "utf8", timeout, maxBuffer: 64 << 20 });
+  const r = spawnSync(SH, ["-c", `exec "$@" 2>&1`, "sh", ...privArgv(), `{ ${cmd}\n} 2>&1`], { encoding: "utf8", timeout, maxBuffer: 64 << 20 });
   if (r.error) throw new Error(`priv 调用失败：${r.error.message}`);
   // 125 连不上 cccodroid、126 Shizuku 没运行/没授权、127 起进程失败：都不能当成「没有输出」往下走，否则会显示「可停的应用 0 个」
   if (r.status >= 125 && r.status <= 127) throw new Error((r.stdout || "").replace(/^priv: /gm, "").trim() || "priv 不可用（Shizuku 没启动或没授权）");
@@ -76,7 +78,8 @@ const CLASS_NAME = { pers: "常驻", sys: "系统", fg: "前台", vis: "可见",
 // 动了会出事的系统组件（多数本来就在常驻档，这里兜底）
 const CORE = [/^android$/, /^android\./, /^com\.android\.(systemui|phone|providers\..*|networkstack.*|bluetooth|nfc|se|shell|server\..*|inputdevices|location\.fused|externalstorage|mtp|settings|permissioncontroller|packageinstaller|vending)$/,
   /^com\.google\.android\.(permissioncontroller|packageinstaller)$/,      // 权限弹窗、安装确认被停掉会打断用户（审查 10-29 第六份 低1）
-  /^com\.google\.android\.(gms|gsf|ext\.services)$/, /^moe\.shizuku\.privileged\.api$/, /^cc\.codroid$/, /^li\.dsh\./];
+  /^com\.google\.android\.(gms|gsf|ext\.services)$/, /^moe\.shizuku\.privileged\.api$/, /^ha\.chi\.mia$/, /^cc\.codroid$/, /^cc\.codrdev$/, /^li\.dsh\./,
+  /shizuku|rikka/i];   // 包名带这两个词的（Shizuku 的周边应用）：停它们的 am 命令会被 cccodroid 当成动到 Shizuku，在后台直接拒掉（审查 0601d）
 
 /** 进程分档（lru）+ 每个进程加载了哪些包（processes）。
  *  后者要紧：停掉一个包，安卓会连带杀掉所有加载过它的进程 —— 停 WebView 包就把用 WebView 的应用全带走了，
@@ -174,7 +177,9 @@ function plan() {
     changed = false;
     const doomed = new Set(apps.filter((a) => !a.protect).map((a) => a.pkg));
     for (const lp of loaded) {
-      if (lp.own.some((p) => doomed.has(p))) continue;     // 它自己就属于要停的包
+      // 整个进程都归要停的包，才算会死。以前只要有一个归属包要停就跳过 —— 白名单包和别的包同进程时，
+      // 停那个包会把白名单包的进程一起带走（#107 09-011）：有一个归属包要留，进程就得活，它加载的包全保护
+      if (lp.own.length && lp.own.every((p) => doomed.has(p))) continue;
       for (const p of lp.pkgs) {
         if (!doomed.has(p)) continue;
         const a = apps.find((x) => x.pkg === p);
@@ -198,10 +203,14 @@ function pssByPid() {
   return m;
 }
 
+/** 停一批包，逐个带回成败：{ stopped, failed }。以前整串只看最后一条的退出码，某个包没停下也报成停了（#107 09-003）。
+ *  用 && / || 接 echo 标记（不用 $?：特权命令免问规则认不清变量，会逐条弹确认） */
 function stopPkgs(pkgs, hard) {
-  if (!pkgs.length) return;
+  if (!pkgs.length) return { stopped: [], failed: [] };
   const verb = hard ? "am force-stop" : "am stop-app";
-  priv(pkgs.map((p) => `${verb} ${sh(p)}`).join("; "), 60000);
+  const out = priv(pkgs.map((p) => `${verb} ${sh(p)} && echo @ok ${sh(p)} || echo @fail ${sh(p)}`).join("; "), 60000).out;
+  const ok = new Set([...out.matchAll(/^@ok (\S+)\s*$/gm)].map((m) => m[1]));
+  return { stopped: pkgs.filter((p) => ok.has(p)), failed: pkgs.filter((p) => !ok.has(p)) };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -216,7 +225,10 @@ async function cmdStatus(json) {
   const mem = meminfo();
   const { cfg, apps } = plan();
   const pss = pssByPid();
-  for (const a of apps) a.pss = a.pids.reduce((s, p) => s + (pss[p] || 0), 0);
+  // 一个进程加载了几个包：它的 PSS 按包数均摊，不然合计按包重复算（#107 09-012）
+  const share = new Map();
+  for (const a of apps) for (const p of a.pids) share.set(p, (share.get(p) || 0) + 1);
+  for (const a of apps) a.pss = Math.round(a.pids.reduce((s, p) => s + (pss[p] || 0) / share.get(p), 0));
   apps.sort((x, y) => y.pss - x.pss);
   if (json) return console.log(JSON.stringify({ enabled: cfg.enabled, whitelist: cfg.whitelist, mem, apps }, null, 1));
   console.log(`内存管家：${cfg.enabled ? "已开启" : "未开启（设置里打开）"}`);
@@ -241,12 +253,14 @@ async function cmdClear(hard, dry, json) {
   const { cfg, apps } = plan();
   if (!dry) requireEnabled(cfg);
   const targets = apps.filter((a) => !a.protect).map((a) => a.pkg);
-  if (!dry) { stopPkgs(targets, hard); await sleep(1500); }
+  let r = { stopped: targets, failed: [] };
+  if (!dry) { r = stopPkgs(targets, hard); await sleep(1500); }
   const after = meminfo();
-  const res = { dryRun: dry, mode: hard ? "force-stop" : "stop-app", stopped: targets, availableBefore: before.available, availableAfter: after.available };
+  const res = { dryRun: dry, mode: hard ? "force-stop" : "stop-app", stopped: r.stopped, failed: r.failed, availableBefore: before.available, availableAfter: after.available };
   if (json) return console.log(JSON.stringify(res));
   if (!targets.length) return console.log("没有可停的后台应用。");
-  console.log(`${dry ? "（演练，没真停）将要" : "已"}${hard ? "强制停止" : "停止"} ${targets.length} 个：${targets.join("、")}`);
+  if (r.stopped.length) console.log(`${dry ? "（演练，没真停）将要" : "已"}${hard ? "强制停止" : "停止"} ${r.stopped.length} 个：${r.stopped.join("、")}`);
+  if (r.failed.length) console.log(`没停下 ${r.failed.length} 个：${r.failed.join("、")}`);
   if (!dry) console.log(`可用内存 ${GB(before.available)} → ${GB(after.available)}`);
 }
 
@@ -256,8 +270,7 @@ async function cmdRun(argv) {
   const { cfg, apps } = plan();
   requireEnabled(cfg);
   const start = meminfo();
-  const first = apps.filter((a) => !a.protect).map((a) => a.pkg);
-  stopPkgs(first, true);
+  const first = stopPkgs(apps.filter((a) => !a.protect).map((a) => a.pkg), true).stopped;
   try { priv("am compact system", 20000); } catch {}
   await sleep(800);
   const ready = meminfo();
@@ -265,16 +278,22 @@ async function cmdRun(argv) {
 
   const revived = new Map();            // 包名 → 复活被压次数
   const tamedNow = new Set();
-  let minAvail = ready.available, busy = false, done = false;
+  let minAvail = ready.available, busy = false, done = false, off = false;
   const tick = setInterval(() => {
     const m = meminfo().available;
     if (m < minAvail) minAvail = m;
-    if (busy || done) return;
+    if (busy || done || off) return;
     busy = true;
     try {
-      const back = plan().apps.filter((a) => !a.protect).map((a) => a.pkg);
+      // 跑着的时候用户在设置里关了内存管家：不再清后台，这一轮限制过的恢复原级别；命令本身照常跑完（#107 09-002）
+      if (!config().enabled) {
+        off = true;
+        for (const p of tamedNow) try { if (untame(p).code === 0) tamedNow.delete(p); } catch {}
+        console.error("cc-mem: 内存管家关掉了，不再清后台" + (tamedNow.size ? `（这几个没恢复成：${[...tamedNow].join("、")}，可 cc-mem untame）` : ""));
+        return;
+      }
+      const back = stopPkgs(plan().apps.filter((a) => !a.protect).map((a) => a.pkg), true).stopped;
       if (back.length) {
-        stopPkgs(back, true);
         for (const p of back) {
           const n = (revived.get(p) || 0) + 1;
           revived.set(p, n);
@@ -301,19 +320,44 @@ async function cmdRun(argv) {
   process.exit(code);
 }
 
+function writeStateAtomic(st) {
+  const tmp = `${STATE_FILE}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    fs.writeFileSync(fd, JSON.stringify(st, null, 2));
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = undefined;
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
+}
+
 // 限制一个包的后台，记下原来的级别；返回 priv 结果
 function tame(p) {
   const st = readJson(STATE_FILE, { tamed: {} });
   const prev = (priv(`am get-bg-restriction-level ${sh(p)}`).out.trim().split(/\s+/).pop()) || "adaptive_bucket";
   if (!(p in st.tamed)) st.tamed[p] = prev;
   const r = priv(`am set-bg-restriction-level ${sh(p)} restricted`);
-  if (r.code === 0) fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
+  if (r.code === 0) writeStateAtomic(st);
   return { r, prev: st.tamed[p] };
+}
+
+// 恢复一个包原来的后台级别（tame 记下的）；返回 priv 结果
+function untame(p) {
+  const st = readJson(STATE_FILE, { tamed: {} });
+  const prev = st.tamed[p] || "adaptive_bucket";
+  const r = priv(`am set-bg-restriction-level ${sh(p)} ${sh(prev)}`);
+  if (r.code === 0) { delete st.tamed[p]; writeStateAtomic(st); }
+  return { ...r, prev };
 }
 
 function cmdTame(pkgs, undo) {
   const cfg = config();
-  requireEnabled(cfg);
+  if (!undo) requireEnabled(cfg);             // 恢复随时可以：关了内存管家以后正要靠它把限制解开
   const st = readJson(STATE_FILE, { tamed: {} });
   for (const p of pkgs) {
     if (!PKG_RE.test(p)) { console.error(`跳过非法包名：${p}`); continue; }
@@ -329,7 +373,7 @@ function cmdTame(pkgs, undo) {
       else console.log(`失败：${p} ${r.err.trim()}`);
     }
   }
-  fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
+  writeStateAtomic(st);
 }
 
 // ── 并行数：留出系统和前台要用的，剩下的按每个任务的估计量分；不超过 CPU 核数 ──

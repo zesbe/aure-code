@@ -1,16 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { CFG, GLIBC_PRELOAD, PATHS, PREFIX, glibcEnv, log, tz } from "./config.mjs";
+import { CFG, GLIBC_PRELOAD, PATHS, PREFIX, glibcEnv, loadPgp, log, tz } from "./config.mjs";
 import { SETTINGS } from "./settings-store.mjs";
-import { enosysRun } from "./claude.mjs";
+import { enosysRun, killTree } from "./claude.mjs";
 import { NEXT, readBody, sendJson } from "./http.mjs";
 import { termEnv } from "./terminal.mjs";
 import { sha256File } from "./components.mjs";
 import { SKILLS_DIR } from "./extensions.mjs";
 import { archiveProblem, parseTarListing, zipEntries } from "./archive-check.mjs";
+import { ucAppBegin, ucAppWrote } from "./userconf.mjs";
+import { pathBlocked } from "./files.mjs";
+import { loadState, writeAtomic } from "./statefile.mjs";
 
 // ── 自定义组件：用户自己导入的 Linux arm64 程序（不经市场，来源由用户负责） ─────────────────
 // 放在 ~/.cccodroid/custom/<id>/（app/ 原样解开的程序，deps/ 自动补的 glibc 库），不进 $PREFIX：换工具包不会被冲掉。
@@ -84,8 +90,128 @@ function glibcVersion() {
   try { const m = /release version (\d+\.\d+)/.exec(fs.readFileSync(path.join(PATHS.glibcLib, "libc.so.6")).toString("latin1")); if (m) GLIBC_VER = m[1]; } catch {}
   return GLIBC_VER;
 }
-const runP = (cmd, args, opts = {}) => new Promise((resolve) => execFile(cmd, args, { env: termEnv(), timeout: 600000, maxBuffer: 16 << 20, ...opts },
-  (err, out, errOut) => resolve({ code: err ? (err.code || 1) : 0, out: String(out || ""), err: String(errOut || err?.message || "") })));
+function runP(cmd, args, opts = {}) {
+  const { timeout = 600000, maxBuffer = 16 << 20, ...rest } = opts;
+  return new Promise((resolve) => {
+    const ch = spawn(cmd, args, { env: termEnv(), stdio: ["ignore", "pipe", "pipe"], detached: true, ...rest });
+    const out = [], err = [];
+    let outN = 0, errN = 0, done = false, killed = "";
+    const finish = (code, msg) => {
+      if (done) return;
+      done = true;
+      clearTimeout(tm);
+      resolve({ code, out: Buffer.concat(out).toString("utf8"), err: Buffer.concat(err).toString("utf8") || msg || "" });
+    };
+    const tm = timeout > 0 ? setTimeout(() => { killed = "timeout"; killTree(ch); }, timeout) : null;
+    ch.stdout.on("data", (d) => { outN += d.length; if (outN > maxBuffer) { killed = "maxBuffer"; killTree(ch); return; } out.push(d); });
+    ch.stderr.on("data", (d) => { errN += d.length; if (errN <= maxBuffer) err.push(d); });
+    ch.on("error", (e) => finish(e.code || 1, e.message));
+    ch.on("close", (code) => finish(killed ? 1 : (code ?? 1), killed));
+  });
+}
+/** 包里的目录可能是只读的（0555，tar / unzip 都照原样还原）：之后遍历、删除都会 EACCES。解开后把真目录都放开成本人可读写（不跟软链） */
+function openDirs(p) {
+  let st; try { st = fs.lstatSync(p); } catch { return; }
+  if (!st.isDirectory()) return;
+  if ((st.mode & 0o700) !== 0o700) try { fs.chmodSync(p, (st.mode & 0o7777) | 0o700); } catch {}
+  let ds = []; try { ds = fs.readdirSync(p); } catch {}
+  for (const d of ds) openDirs(path.join(p, d));
+}
+const gunzipAsync = promisify(zlib.gunzip);
+async function openDirsAsync(p) {
+  let st; try { st = await fs.promises.lstat(p); } catch { return; }
+  if (!st.isDirectory()) return;
+  if ((st.mode & 0o700) !== 0o700) try { await fs.promises.chmod(p, (st.mode & 0o7777) | 0o700); } catch {}
+  let ds = []; try { ds = await fs.promises.readdir(p); } catch {}
+  for (const d of ds) await openDirsAsync(path.join(p, d));
+}
+async function rmTreeAsync(p) {
+  try { await fs.promises.rm(p, { recursive: true, force: true }); return; } catch {}
+  try { await openDirsAsync(p); await fs.promises.rm(p, { recursive: true, force: true }); } catch (e) { log(`[custom] 删不掉 ${p}：${e.code || e.message}`); }
+}
+/** 删目录：删不动（只读目录）就先放开权限再删；还删不掉只记日志，不抛（11-04 报告 六-9） */
+function rmTree(p) {
+  try { fs.rmSync(p, { recursive: true, force: true }); return; } catch {}
+  try { openDirs(p); fs.rmSync(p, { recursive: true, force: true }); } catch (e) { log(`[custom] 删不掉 ${p}：${e.code || e.message}`); }
+}
+/**
+ * 解压，同时盯着实际写了多少：包里登记的大小能造假（zip 中央目录写 1 KB，数据流解出几 GB），
+ * 所以按目标目录树自身的已分配字节（lstat 的 blocks×512 与逻辑大小取大，堵死稀疏文件与 btrfs 统计盲区）+ 文件数算，
+ * 超过上限、条目数太多就杀掉（11-04 报告 六-9）。分区余量检查保留作全局兜底。
+ */
+const UNPACK_MAX_FILES = 200000, UNPACK_RESERVE = 512 * 1024 * 1024;
+/** 目标目录树自身的已分配字节 + 文件数（lstat，不跟软链；读不到的条目跳过不抛） */
+function treeUsage(dir) {
+  let bytes = 0, files = 0;
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop();
+    let ents; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { stack.push(p); continue; }
+      files++;
+      try { const st = fs.lstatSync(p); if (st.isFile()) bytes += Math.max((st.blocks || 0) * 512, st.size || 0); } catch {}
+    }
+  }
+  return { bytes, files };
+}
+function runCapped(cmd, args, dir, max) {
+  return new Promise((resolve) => {
+    let f0; try { f0 = fs.statfsSync(dir); } catch {}
+    let baseTree = { bytes: 0, files: 0 };
+    if (dir) { try { baseTree = treeUsage(dir); } catch {} }
+    let over = 0, done = false, killed = "", lastTree = 0;
+    const out = [], err = [];
+    let outN = 0, errN = 0;
+    const ch = spawn(cmd, args, { env: termEnv(), stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const finish = (code, msg) => {
+      if (done) return;
+      done = true;
+      clearInterval(t);
+      clearTimeout(tm);
+      resolve(over ? { code: "TOOBIG", used: over, out: "", err: "" }
+        : { code, out: Buffer.concat(out).toString("utf8"), err: Buffer.concat(err).toString("utf8") || msg || "" });
+    };
+    const tm = setTimeout(() => { killed = "timeout"; killTree(ch); }, 600000);
+    const checkQuota = (forceTree) => {
+      if (over || done) return;
+      let used = 0, files = 0, availOk = true;
+      if (f0) {
+        try {
+          const f = fs.statfsSync(dir);
+          used = Math.max(0, (f0.bavail - f.bavail) * f.bsize);
+          files = Math.max(0, f0.ffree - f.ffree);
+          if (f.bavail * f.bsize < UNPACK_RESERVE) availOk = false;
+        } catch {}
+      }
+      const now = Date.now();
+      if (forceTree || now - lastTree >= 400) {
+        try {
+          const tu = treeUsage(dir);
+          const dBytes = Math.max(0, tu.bytes - baseTree.bytes);
+          const dFiles = Math.max(0, tu.files - baseTree.files);
+          if (dBytes > used) used = dBytes;
+          if (dFiles > files) files = dFiles;
+        } catch {}
+        const dt = Date.now() - now;
+        lastTree = Date.now() + dt * 2;
+      }
+      if (used > max || files > UNPACK_MAX_FILES || !availOk) {
+        over = Math.max(used, 1);
+        killTree(ch);
+      }
+    };
+    ch.stdout.on("data", (d) => { outN += d.length; if (outN <= (16 << 20)) out.push(d); });
+    ch.stderr.on("data", (d) => { errN += d.length; if (errN <= (16 << 20)) err.push(d); });
+    ch.on("error", (e) => finish(e.code || 1, e.message));
+    ch.on("close", (code) => {
+      if (dir && !over && !killed) checkQuota(true);
+      finish(killed ? 1 : (code ?? 1), killed);
+    });
+    const t = setInterval(() => checkQuota(false), 200);
+  });
+}
 function walkFiles(root, rel = "", out = [], cap = 50000) {
   for (const d of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
     if (out.length >= cap) break;
@@ -97,37 +223,72 @@ function walkFiles(root, rel = "", out = [], cap = 50000) {
 const customSlug = (s) => String(s || "").toLowerCase().replace(/\.(tar\.(gz|xz|bz2|zst)|tgz|txz|tbz2?|tar|zip)$/i, "")
   .replace(/[-_.]?(v?\d+(\.\d+)+.*|linux.*|aarch64.*|arm64.*)$/i, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "program";
 const CMD_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
-/** 命令名能不能用：工具包里已有（PATH 里排在前面，会被盖住）、或别的自定义组件占了，都不行 */
+// 正在安装中的命令名 → 组件 id：补库、patchelf 这些 await 期间先占住名字，别让另一个组件装同一个命令（#122-4）
+const CMD_RESERVED = new Map();
+/** 命令名能不能用：工具包里已有（PATH 里排在前面，会被盖住）、别的自定义组件正占着 / 已经占了，都不行 */
 function customCmdClash(cmd, selfId) {
   if (fs.existsSync(path.join(PREFIX, "bin", cmd))) return "toolkit";
+  // PATH 里排在自定义组件后面的：cccodroid 自带的（priv…）和安卓系统的（am、settings…）。同名会把它们盖住，
+  // 应用自己按名字调的 priv 也会被劫持（11-03 审查 L-9）
+  const bin = process.env.CCAPP_BIN;
+  for (const d of [bin && path.join(bin, "..", "pre"), bin, "/system/bin", "/system/xbin"]) if (d && fs.existsSync(path.join(d, cmd))) return "system";
+  const rsv = CMD_RESERVED.get(cmd);
+  if (rsv && rsv !== selfId) return "busy";
   const w = path.join(CUSTOM_BIN, cmd);
-  if (fs.existsSync(w)) { const m = /cccodroid-custom-id: ([a-z0-9-]+)/.exec(fs.readFileSync(w, "utf8").slice(0, 400)); if (!m || m[1] !== selfId) return "custom"; }
+  // 用 headOf：lstat + O_NOFOLLOW|O_NONBLOCK，FIFO/设备文件不会把网关事件循环卡死（审查 11-05）
+  if (fs.existsSync(w)) { const m = /cccodroid-custom-id: ([a-z0-9-]+)/.exec(headOf(w, 400)); if (!m || m[1] !== selfId) return "custom"; }
   return "";
 }
 
-// Termux glibc 仓库的 Contents（文件 → 包）与 Packages（包 → 下载地址、sha256），缓存一天
-async function glibcRepoIndex() {
-  const cache = path.join(CUSTOM_DIR, ".cache"); fs.mkdirSync(cache, { recursive: true });
-  const get = async (name, url) => {
-    const f = path.join(cache, name), part = f + "." + crypto.randomBytes(3).toString("hex") + ".part";
-    try { if (Date.now() - fs.statSync(f).mtimeMs < 86400000) return fs.readFileSync(f); } catch {}
-    const r = await runP(path.join(PREFIX, "bin", "curl"), ["-fsSL", "--max-time", "120", "--retry", "2", "-o", part, url]);
-    if (r.code) { fs.rmSync(part, { force: true }); if (fs.existsSync(f)) return fs.readFileSync(f); throw new Error(tz("取不到 glibc 仓库索引：{msg}", { msg: r.err.trim().split("\n").pop() })); }
-    fs.renameSync(part, f); return fs.readFileSync(f);
-  };
-  const contents = zlib.gunzipSync(await get("Contents-glibc.gz", GLIBC_REPO + "dists/glibc/Contents-aarch64.gz")).toString();
-  const lib = new Map();
-  for (const l of contents.split("\n")) {
-    if (!l.startsWith(GLIBC_REPO_LIB)) continue;
-    const sp = l.lastIndexOf(" "), p = l.slice(GLIBC_REPO_LIB.length, sp).trim();
-    if (!p.includes("/")) lib.set(p, l.slice(sp + 1).split(",")[0].replace(/^.*\//, ""));
-  }
-  const pk = new Map();
-  for (const blk of (await get("Packages-glibc", GLIBC_REPO + "dists/glibc/stable/binary-aarch64/Packages")).toString().split("\n\n")) {
-    const f = Object.fromEntries(blk.split("\n").map((x) => [x.slice(0, x.indexOf(":")), x.slice(x.indexOf(":") + 1).trim()]));
-    if (f.Package) pk.set(f.Package, { version: f.Version, file: f.Filename, sha256: f.SHA256, size: +f.Size || 0 });
-  }
-  return { lib, pk };
+/** 测试用：直接看命令名预留和冲突判断（#122-4） */
+export const _customForTest = { CMD_RESERVED, CUSTOM_STAGES, customCmdClash, customSkill, rmTree, runCapped, treeUsage, headOf, customRecords, CUSTOM_DIR };
+
+const GZ_MAX = 256 << 20, DEB_MAX = 512 << 20;
+// Termux glibc 仓库的 Contents（文件 → 包）与 Packages（包 → 下载地址、sha256），缓存一天。
+// 先用 Termux 自动构建钥验 Release 的签名，再按 Release 里的 SHA256 核 Contents 和 Packages：
+// 以前只信 TLS，镜像或中间人给一份自洽的 Packages 就能塞进任意 .so（11-03 审查 M-5，同 devkit.mjs 的 loadRepo）
+let glibcRepoInFlight = null;
+async function glibcRepoIndex(fresh = false) {
+  if (!fresh && glibcRepoInFlight) return glibcRepoInFlight;
+  const run = (async () => {
+    const cache = path.join(CUSTOM_DIR, ".cache"); fs.mkdirSync(cache, { recursive: true });
+    const get = async (name, url) => {
+      const f = path.join(cache, name), part = f + "." + crypto.randomBytes(3).toString("hex") + ".part";
+      try { if (!fresh && Date.now() - (await fs.promises.stat(f)).mtimeMs < 86400000) return await fs.promises.readFile(f); } catch {}
+      const r = await runP(path.join(PREFIX, "bin", "curl"), ["-fsSL", "--max-time", "120", "--retry", "2", "-o", part, url]);
+      if (r.code) { fs.rmSync(part, { force: true }); if (fs.existsSync(f)) return await fs.promises.readFile(f); throw new Error(tz("取不到 glibc 仓库索引：{msg}", { msg: r.err.trim().split("\n").pop() })); }
+      fs.renameSync(part, f); return await fs.promises.readFile(f);
+    };
+    const { TERMUX_KEYS, verifyDetached } = await loadPgp();
+    const rel = await get("Release-glibc", GLIBC_REPO + "dists/glibc/Release");
+    verifyDetached(rel, (await get("Release-glibc.gpg", GLIBC_REPO + "dists/glibc/Release.gpg")).toString(), TERMUX_KEYS);
+    const sums = new Map();
+    for (const l of (rel.toString().split("SHA256:")[1] || "").split("\n")) { const m = /^ ([0-9a-f]{64})\s+\d+\s+(\S+)$/.exec(l); if (m) sums.set(m[2], m[1]); else if (l && !l.startsWith(" ")) break; }
+    const checked = async (name, rp) => {
+      const b = await get(name, GLIBC_REPO + "dists/glibc/" + rp);
+      if (sums.get(rp) === crypto.createHash("sha256").update(b).digest("hex")) return b;
+      if (!fresh) throw Object.assign(new Error("stale"), { stale: true });   // 缓存和新的 Release 对不上：整套重取一次
+      throw new Error(tz("glibc 仓库的 {f} 和签过名的 Release 对不上", { f: rp }));
+    };
+    let contentsGz, pkgsBuf;
+    try { contentsGz = await checked("Contents-glibc.gz", "Contents-aarch64.gz"); pkgsBuf = await checked("Packages-glibc", "stable/binary-aarch64/Packages"); }
+    catch (e) { if (e.stale) return glibcRepoIndex(true); throw e; }
+    const contents = (await gunzipAsync(contentsGz, { maxOutputLength: GZ_MAX })).toString();
+    const lib = new Map();
+    for (const l of contents.split("\n")) {
+      if (!l.startsWith(GLIBC_REPO_LIB)) continue;
+      const sp = l.lastIndexOf(" "), p = l.slice(GLIBC_REPO_LIB.length, sp).trim();
+      if (!p.includes("/")) lib.set(p, l.slice(sp + 1).split(",")[0].replace(/^.*\//, ""));
+    }
+    const pk = new Map();
+    for (const blk of pkgsBuf.toString().split("\n\n")) {
+      const f = Object.fromEntries(blk.split("\n").map((x) => [x.slice(0, x.indexOf(":")), x.slice(x.indexOf(":") + 1).trim()]));
+      if (f.Package) pk.set(f.Package, { version: f.Version, file: f.Filename, sha256: f.SHA256, size: +f.Size || 0 });
+    }
+    return { lib, pk };
+  })().finally(() => { if (glibcRepoInFlight === run) glibcRepoInFlight = null; });
+  if (!fresh) glibcRepoInFlight = run;
+  return run;
 }
 
 /** 一个目录里所有 ELF 的「能提供的库名」（文件名 + SONAME） */
@@ -149,21 +310,44 @@ async function unpackedSize(sp, zip) {
 }
 
 /** 分析：解开（压缩包）或拷进（单个文件）暂存区，逐个看 ELF，列出程序、缺的库、能补的库 */
-async function customAnalyze(src) {
+async function customAnalyze(src, displayName) {
   if (!PREFIX) return { ok: false, message: "only available in cccodroid" };
   let sp = String(src || "").trim();
   if (!sp) return { ok: false, message: tz("没给文件") };
   if (!path.isAbsolute(sp)) sp = path.join(CFG.workspace, sp);
-  let st; try { st = fs.statSync(sp); } catch { return { ok: false, message: tz("找不到文件：{p}", { p: sp }) }; }
+  let st; try { sp = fs.realpathSync(sp); st = fs.statSync(sp); } catch { return { ok: false, message: tz("找不到文件：{p}", { p: sp }) }; }
+  // 同文件面板的路径政策：应用私有目录、凭据不许拿来分析（以前这里是唯一没过 pathBlocked 的路径入口，0.6.9 审计 P2 R1）。
+  // 自己上传的暂存目录在私有树里，要放行，否则上传功能整个不能用了
+  const ownStaging = (p) => p === CUSTOM_DIR || p.startsWith(CUSTOM_DIR + path.sep);
+  if (!ownStaging(sp) && pathBlocked(sp)) return { ok: false, message: tz("这个位置不能读") };
   if (!st.isFile()) return { ok: false, message: tz("要选一个文件（程序本身或压缩包）") };
-  for (const [k, v] of CUSTOM_STAGES) if (Date.now() - v.at > 3600000) { fs.rmSync(v.dir, { recursive: true, force: true }); CUSTOM_STAGES.delete(k); }
+  for (const [k, v] of CUSTOM_STAGES) if (Date.now() - v.at > 3600000) { await rmTreeAsync(v.dir); CUSTOM_STAGES.delete(k); }
+  // 盘上的也扫：暂存表只在内存里，网关重启后表空了，没装也没丢弃的 .stage-* 就永远留着（0.6.9 审计 196-供应链.2）。
+  // 不能见一个删一个：一小时内的还能读回来接着装（195-J.4），正在分析的目录也是新的。按 report.json 的时刻、没有就按目录时间算
+  try {
+    for (const n of fs.readdirSync(CUSTOM_DIR)) {
+      if (!/^\.stage-[0-9a-f]{12}$/.test(n) || CUSTOM_STAGES.has(n.slice(7))) continue;
+      const d = path.join(CUSTOM_DIR, n);
+      let at = 0;
+      try { at = Number(JSON.parse(fs.readFileSync(path.join(d, "report.json"), "utf8")).at) || 0; } catch {}
+      if (!at) try { at = fs.lstatSync(d).mtimeMs; } catch { continue; }
+      if (Date.now() - at > 3600000) await rmTreeAsync(d);
+    }
+  } catch {}
   const stage = crypto.randomBytes(6).toString("hex");
   const dir = path.join(CUSTOM_DIR, ".stage-" + stage), x = path.join(dir, "x");
   fs.mkdirSync(x, { recursive: true });
-  const base = path.basename(sp), warnings = [];
-  const fail = (m) => { fs.rmSync(dir, { recursive: true, force: true }); return { ok: false, message: m }; };
+  // 上传落盘用的是 ASCII 化的临时名（带随机前缀）：显示名、默认 ID 要用用户原来的文件名，
+  // 不能把「工具-1.2.zip」变成「a1b2c3d4-______.zip」（195-J.3）
+  const base = path.basename(String(displayName || "").trim()) || path.basename(sp), warnings = [];
+  const fail = async (m) => { await rmTreeAsync(dir); return { ok: false, message: m }; };
   const isTar = /\.(tar\.(gz|xz|bz2|zst)|tgz|txz|tbz2?|tar)$/i.test(base), isZip = /\.zip$/i.test(base);
   if (isTar || isZip) {
+    // 先拷进私有暂存区再查、再解：查和解是两次打开，源文件在共享存储上，中间能被换成另一个包（11-03 审查 L-5）
+    // 暂存文件名用随机串：显示名可能很长或是中文，直接拼进文件名会超 255 字节
+    const own = path.join(dir, "src-" + crypto.randomBytes(4).toString("hex") + path.extname(sp).slice(0, 16).replace(/[^\w.]/g, ""));
+    try { await fs.promises.copyFile(sp, own); } catch (e) { return fail(tz("拷不进暂存区：{msg}", { msg: e.code || e.message })); }
+    sp = own;
     const n = await unpackedSize(sp, isZip);
     if (n == null) return fail(tz("读不出压缩包的目录，可能已损坏"));
     if (n > UNPACK_MAX) return fail(tz("解开后有 {n} MB，超过 {max} MB 的上限", { n: Math.round(n / 1048576), max: UNPACK_MAX >> 20 }));
@@ -181,10 +365,12 @@ async function customAnalyze(src) {
     if (bad) return fail(tz("这个压缩包里有条目会写到包外面（{p}），为安全起见不解开", { p: String(bad.name).slice(0, 200) }));
   }
   if (isTar) {
-    const r = await runP(path.join(PREFIX, "bin", "tar"), ["-xf", sp, "-C", x, "--no-same-owner"]);
+    const r = await runCapped(path.join(PREFIX, "bin", "tar"), ["-xf", sp, "-C", x, "--no-same-owner"], x, UNPACK_MAX);
+    if (r.code === "TOOBIG") return fail(tz("解开后有 {n} MB，超过 {max} MB 的上限", { n: Math.round(r.used / 1048576), max: UNPACK_MAX >> 20 }));
     if (r.code) return fail(tz("解压失败：{msg}", { msg: r.err.trim().split("\n").slice(-2).join(" ") }));
   } else if (isZip) {
-    const r = await runP(path.join(PREFIX, "bin", "unzip"), ["-q", "-o", sp, "-d", x]);
+    const r = await runCapped(path.join(PREFIX, "bin", "unzip"), ["-q", "-o", sp, "-d", x], x, UNPACK_MAX);
+    if (r.code === "TOOBIG") return fail(tz("解开后有 {n} MB，超过 {max} MB 的上限", { n: Math.round(r.used / 1048576), max: UNPACK_MAX >> 20 }));
     if (r.code > 1) return fail(tz("解压失败：{msg}", { msg: r.err.trim().split("\n").slice(-2).join(" ") }));
   } else if (/\.(deb|rpm|apk|appimage)$/i.test(base)) {
     return fail(tz("{ext} 包还不支持：请用程序本身、或 .tar.gz / .zip 压缩包", { ext: base.split(".").pop() }));
@@ -194,6 +380,7 @@ async function customAnalyze(src) {
     const name = base.replace(/[^\w.+-]/g, "_");
     fs.copyFileSync(sp, path.join(x, name)); fs.chmodSync(path.join(x, name), 0o755);
   }
+  openDirs(x);
   // 解出来的软链只许指向包内：绝对路径或者跳出去的一律删掉（不然装进去以后顺着它能碰到别处）
   const all = walkFiles(x);
   for (const f of all.filter((a) => a.link)) {
@@ -273,7 +460,10 @@ async function customAnalyze(src) {
     glibc: gv, gpu: fs.existsSync(path.join(PREFIX, "bin", "lgpu-run")),
     readme: files.map((f) => f.rel).find((r) => /^readme(\.(md|txt))?$/i.test(path.basename(r)) && !r.includes("/", r.indexOf("/") + 1)) || "",
   };
-  CUSTOM_STAGES.set(stage, { dir, root, report, at: Date.now() });
+  const at = Date.now();
+  CUSTOM_STAGES.set(stage, { dir, root, report, at });
+  // 分析结果也存一份在暂存目录里：网关重启后内存表没了，向导还在，安装还能接着装（195-J.4）
+  try { fs.writeFileSync(path.join(dir, "report.json"), JSON.stringify({ at, root: path.relative(dir, root), report })); } catch {}
   return report;
 }
 
@@ -282,50 +472,63 @@ async function customAnalyze(src) {
 async function customFetchLibs(want, deps, have, log2) {
   const ix = await glibcRepoIndex();
   const cache = path.join(CUSTOM_DIR, ".cache"), got = [];
+  // 每次补库独立工作目录，避免并发 customInstall 结束时互删 .cache/*.deb
+  const runDir = path.join(cache, "run-" + crypto.randomBytes(4).toString("hex"));
+  // 仓库里找不到、或包里没有这个文件的：一路记着，最后报「还缺」。以前每轮把 want 清空，补进来的库自己缺的二级依赖找不到就悄悄丢了（#104 05-011）
+  const miss = new Set();
   fs.mkdirSync(deps, { recursive: true });
-  for (let round = 0; want.size && round < 6; round++) {
-    const byPkg = new Map();
-    for (const n of want) { if (have.has(n)) continue; const p = ix.lib.get(n); if (p && ix.pk.has(p)) (byPkg.get(p) || byPkg.set(p, []).get(p)).push(n); }
-    want = new Set();
-    for (const [pkg, names] of byPkg) {
-      const m = ix.pk.get(pkg), deb = path.join(cache, path.basename(m.file));
-      let ok = false; try { ok = (await sha256File(deb)) === m.sha256; } catch {}
-      if (!ok) {
-        const part = deb + "." + crypto.randomBytes(3).toString("hex") + ".part";
-        log2(tz("下载 {pkg}（{mb} MB）", { pkg, mb: Math.max(1, Math.round(m.size / 1048576)) }));
-        const r = await runP(path.join(PREFIX, "bin", "curl"), ["-fsSL", "--max-time", "900", "--retry", "2", "-o", part, GLIBC_REPO + m.file]);
-        if (r.code) { fs.rmSync(part, { force: true }); throw new Error(tz("下载 {pkg} 失败：{msg}", { pkg, msg: r.err.trim().split("\n").pop() })); }
-        if ((await sha256File(part)) !== m.sha256) { fs.rmSync(part, { force: true }); throw new Error(tz("{pkg} 校验不对", { pkg })); }
-        fs.renameSync(part, deb);
+  fs.mkdirSync(runDir, { recursive: true });
+  try {
+    for (let round = 0; want.size && round < 6; round++) {
+      const byPkg = new Map();
+      for (const n of want) { if (have.has(n)) continue; const p = ix.lib.get(n); if (p && ix.pk.has(p)) (byPkg.get(p) || byPkg.set(p, []).get(p)).push(n); else miss.add(n); }
+      want = new Set();
+      for (const [pkg, names] of byPkg) {
+        const m = ix.pk.get(pkg), deb = path.join(runDir, path.basename(m.file));
+        if (!(m.size > 0 && m.size <= DEB_MAX) || !/^[0-9a-f]{64}$/.test(m.sha256 || "")) throw new Error(tz("{pkg} 的索引条目不对", { pkg }));
+        let ok = false; try { ok = (await sha256File(deb)) === m.sha256; } catch {}
+        if (!ok) {
+          const part = deb + "." + crypto.randomBytes(3).toString("hex") + ".part";
+          log2(tz("下载 {pkg}（{mb} MB）", { pkg, mb: Math.max(1, Math.round(m.size / 1048576)) }));
+          const r = await runP(path.join(PREFIX, "bin", "curl"), ["-fsSL", "--max-time", "900", "--retry", "2", "-o", part, GLIBC_REPO + m.file]);
+          if (r.code) { fs.rmSync(part, { force: true }); throw new Error(tz("下载 {pkg} 失败：{msg}", { pkg, msg: r.err.trim().split("\n").pop() })); }
+          if ((await sha256File(part)) !== m.sha256) { fs.rmSync(part, { force: true }); throw new Error(tz("{pkg} 校验不对", { pkg })); }
+          fs.renameSync(part, deb);
+        }
+        // .deb 是 ar 包：找 data.tar.*，用工具包的 tar 解到临时目录
+        const buf = await fs.promises.readFile(deb); let off = 8, member = null;
+        while (off + 60 <= buf.length) {
+          const nm = buf.toString("latin1", off, off + 16).trim().replace(/\/$/, ""), size = parseInt(buf.toString("latin1", off + 48, off + 58), 10);
+          if (nm.startsWith("data.tar")) { member = { nm, data: buf.subarray(off + 60, off + 60 + size) }; break; }
+          off += 60 + size + (size & 1);
+        }
+        if (!member) throw new Error(tz("{pkg} 的包结构不对", { pkg }));
+        const tmp = path.join(runDir, "x-" + pkg + "-" + crypto.randomBytes(3).toString("hex")); await rmTreeAsync(tmp); fs.mkdirSync(tmp, { recursive: true });
+        const tf = path.join(tmp, member.nm); await fs.promises.writeFile(tf, member.data);
+        // 解之前看目录：条目跳出包外、或经过包里的软链的，整包不解（同导入程序时的检查）
+        const ls = await runP(path.join(PREFIX, "bin", "tar"), ["-tv", "--quoting-style=c", "-f", tf], { maxBuffer: 64 << 20 });
+        let bad = ls.code ? { name: "?" } : null;
+        try { if (!bad) bad = archiveProblem(parseTarListing(ls.out)); } catch { bad = { name: "?" }; }
+        if (bad) { await rmTreeAsync(tmp); throw new Error(tz("{pkg} 里有条目会写到包外面，不解开", { pkg })); }
+        const r = await runP(path.join(PREFIX, "bin", "tar"), ["-xf", tf, "-C", tmp, "--no-same-owner", "./" + GLIBC_REPO_LIB]);
+        if (r.code) { await rmTreeAsync(tmp); throw new Error(tz("解开 {pkg} 失败：{msg}", { pkg, msg: r.err.trim().split("\n").pop() })); }
+        const libd = path.join(tmp, GLIBC_REPO_LIB);
+        for (const n of names) {
+          if (have.has(n)) continue;
+          let real; try { real = fs.realpathSync(path.join(libd, n)); } catch { miss.add(n); continue; }
+          if (!real.startsWith(tmp + path.sep)) { miss.add(n); continue; }
+          await fs.promises.copyFile(real, path.join(deps, n)); await fs.promises.chmod(path.join(deps, n), 0o755);
+          have.add(n); got.push({ soname: n, pkg, version: m.version });
+          const e = elfInfo(path.join(deps, n));
+          for (const d of (e && e.needed) || []) if (!have.has(d)) want.add(d);
+        }
+        await rmTreeAsync(tmp);
       }
-      // .deb 是 ar 包：找 data.tar.*，用工具包的 tar 解到临时目录
-      const buf = fs.readFileSync(deb); let off = 8, member = null;
-      while (off + 60 <= buf.length) {
-        const nm = buf.toString("latin1", off, off + 16).trim().replace(/\/$/, ""), size = parseInt(buf.toString("latin1", off + 48, off + 58), 10);
-        if (nm.startsWith("data.tar")) { member = { nm, data: buf.subarray(off + 60, off + 60 + size) }; break; }
-        off += 60 + size + (size & 1);
-      }
-      if (!member) throw new Error(tz("{pkg} 的包结构不对", { pkg }));
-      const tmp = path.join(cache, "x-" + pkg + "-" + crypto.randomBytes(3).toString("hex")); fs.rmSync(tmp, { recursive: true, force: true }); fs.mkdirSync(tmp, { recursive: true });
-      const tf = path.join(tmp, member.nm); fs.writeFileSync(tf, member.data);
-      const r = await runP(path.join(PREFIX, "bin", "tar"), ["-xf", tf, "-C", tmp, "--no-same-owner", "./" + GLIBC_REPO_LIB]);
-      if (r.code) { fs.rmSync(tmp, { recursive: true, force: true }); throw new Error(tz("解开 {pkg} 失败：{msg}", { pkg, msg: r.err.trim().split("\n").pop() })); }
-      const libd = path.join(tmp, GLIBC_REPO_LIB);
-      for (const n of names) {
-        if (have.has(n)) continue;
-        let real; try { real = fs.realpathSync(path.join(libd, n)); } catch { continue; }
-        if (!real.startsWith(tmp + path.sep)) continue;
-        fs.copyFileSync(real, path.join(deps, n)); fs.chmodSync(path.join(deps, n), 0o755);
-        have.add(n); got.push({ soname: n, pkg, version: m.version });
-        const e = elfInfo(path.join(deps, n));
-        for (const d of (e && e.needed) || []) if (!have.has(d)) want.add(d);
-      }
-      fs.rmSync(tmp, { recursive: true, force: true });
     }
+    return { got, still: [...new Set([...miss, ...want])].filter((n) => !have.has(n)) };   // 6 轮还没补完的也算缺
+  } finally {
+    await rmTreeAsync(runDir);
   }
-  // 下载的 .deb 只是中转（gcc-libs 就 20 多 MB），用完删掉；索引留着
-  for (const f of fs.readdirSync(cache)) if (f.endsWith(".deb")) fs.rmSync(path.join(cache, f), { force: true });
-  return { got, still: [...want].filter((n) => !have.has(n)) };
 }
 
 // patchelf 写进程序的解释器：一律用工具包里的 ld.so —— 路径固定。PATHS.loader 在「经加载器」时是 APK 里那份，
@@ -356,18 +559,21 @@ function customWrapper(id, p, appDir, libs, opts) {
   return head + `exec ${shq(prog)} "$@"\n`;          // 脚本：保留 termux-exec，#!/usr/bin/env 之类才认得
 }
 
+// description 一律写成带引号的 YAML 字符串：说明里有「用途: 转换」这种冒号，裸写就是不合法的 YAML（#135）
 function customSkill(rec) {
+  const one = (v, n = 500) => String(v == null ? "" : v).replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").trim().slice(0, n);
+  const name = one(rec.name, 80), desc = one(rec.desc, 500), source = one(rec.source, 300);
   const kindZh = { glibc: "glibc 程序（Linux 发行版那种），经本应用的 glibc 加载器启动", bionic: "安卓原生程序（bionic）", static: "静态链接程序", script: "脚本" };
   const lines = rec.entries.map((e) => `- \`${e.cmd}\` → \`${path.join(rec.dir, "app", e.rel)}\`：${kindZh[e.kind] || e.kind}${e.gpu ? "，经 gpu-driver-glibc 的 lgpu-run 用 GPU（Vulkan / Turnip）" : ""}${e.patchelf ? "，已用 patchelf 改了解释器和 RUNPATH" : ""}`);
   return `---
 name: custom-${rec.id}
-description: 用户自己导入的程序「${rec.name.replace(/\n/g, " ")}」${rec.desc ? "：" + rec.desc.replace(/\n/g, " ") : ""}（cccodroid 自定义组件）。命令：${rec.entries.map((e) => e.cmd).join("、")}。用户提到它或要用这些命令时使用。
+description: ${JSON.stringify(`用户自己导入的程序「${name}」${desc ? "：" + desc : ""}（cccodroid 自定义组件）。命令：${rec.entries.map((e) => e.cmd).join("、")}。用户提到它或要用这些命令时使用。`)}
 ---
 
-# ${rec.name}（自定义组件）
+# ${name}（自定义组件）
 
-用户在扩展页「自定义组件」里自己导入的 Linux arm64 程序（来源：\`${rec.source}\`）。**没经过 cccodroid 验证**，能不能用以实际运行为准。
-${rec.desc ? "\n用户的说明：" + rec.desc + "\n" : ""}
+用户在扩展页「自定义组件」里自己导入的 Linux arm64 程序（来源：\`${source}\`）。**没经过 cccodroid 验证**，能不能用以实际运行为准。
+${desc ? "\n用户的说明：" + desc + "\n" : ""}
 ## 运行链路
 
 ${lines.join("\n")}
@@ -388,7 +594,23 @@ ${lines.join("\n")}
 
 async function customInstall(b) {
   if (!PREFIX) return { ok: false, message: "only available in cccodroid" };
-  const s = CUSTOM_STAGES.get(String(b.stage || ""));
+  let s = CUSTOM_STAGES.get(String(b.stage || ""));
+  if (!s) {
+    // 网关重启后内存里的暂存表没了，但分析结果和暂存目录还在盘上：读回来接着装（195-J.4）
+    const stg = String(b.stage || "");
+    if (/^[0-9a-f]{12}$/.test(stg)) {
+      const dir = path.join(CUSTOM_DIR, ".stage-" + stg);
+      try {
+        const saved = JSON.parse(fs.readFileSync(path.join(dir, "report.json"), "utf8"));
+        const at = Number(saved.at) || 0;
+        const root = path.resolve(dir, String(saved.root || "x"));
+        if (saved.report && Date.now() - at < 3600000 && root.startsWith(dir + path.sep) && fs.existsSync(root)) {
+          s = { dir, root, report: saved.report, at };
+          CUSTOM_STAGES.set(stg, s);
+        }
+      } catch {}
+    }
+  }
   if (!s) return { ok: false, message: tz("分析结果过期了，重新导入一次") };
   const id = String(b.id || "");
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(id)) return { ok: false, message: tz("名字只能用小写字母、数字和 -") };
@@ -402,17 +624,22 @@ async function customInstall(b) {
     if (!CMD_RE.test(cmd)) return { ok: false, message: tz("命令名不合法：{c}", { c: cmd }) };
     if (seen.has(cmd)) return { ok: false, message: tz("命令名重复：{c}", { c: cmd }) };
     const clash = customCmdClash(cmd, id);
-    if (clash) return { ok: false, message: clash === "toolkit" ? tz("命令 {c} 工具包里已经有了，换个名字", { c: cmd }) : tz("命令 {c} 被别的自定义组件占了", { c: cmd }) };
+    if (clash) return { ok: false, message: clash === "toolkit" ? tz("命令 {c} 工具包里已经有了，换个名字", { c: cmd }) : clash === "system" ? tz("命令 {c} 是系统或 cccodroid 自带的，换个名字", { c: cmd }) : clash === "busy" ? tz("命令 {c} 正在被另一个组件安装，稍后再试或换个名字", { c: cmd }) : tz("命令 {c} 被别的自定义组件占了", { c: cmd }) };
     seen.add(cmd);
     entries.push({ rel: p.rel, cmd, kind: p.kind, gpu: !!e.gpu && p.kind === "glibc" && s.report.gpu, patchelf: !!e.patchelf && p.kind === "glibc" && !e.gpu });
   }
   if (!entries.length) return { ok: false, message: tz("至少选一个要用的命令") };
+  // 同名技能是用户自己的（不是我们生成的）、或者是个软链：不覆盖（11-03 审查 L-10）
+  const sk0 = path.join(SKILLS_DIR, "custom-" + id);
+  if (fs.existsSync(sk0) && !customSkillOurs(sk0, id)) return { ok: false, message: tz("已经有一个叫 custom-{id} 的技能了，换个名字", { id }) };
+  // 先占住命令名：下面补库、patchelf 都要等，另一个组件的安装会在这期间看到这个名字已被占用（#122-4）
+  for (const e of entries) CMD_RESERVED.set(e.cmd, id);
   const msgs = [], log2 = (m) => { msgs.push(m); log(`[custom] ${id}：${m}`); };
-  fs.mkdirSync(dir, { recursive: true });
   const appDir = path.join(dir, "app"), deps = path.join(dir, "deps");
   try {
+    fs.mkdirSync(dir, { recursive: true });
     fs.renameSync(s.root, appDir);
-    fs.rmSync(s.dir, { recursive: true, force: true });
+    rmTree(s.dir);
     CUSTOM_STAGES.delete(b.stage);
     // 补库
     let got = [], still = [];
@@ -429,6 +656,10 @@ async function customInstall(b) {
       const r = await runP(path.join(PREFIX, "bin", "patchelf"), ["--set-interpreter", STABLE_LD(), "--set-rpath", libs.join(":"), f]);
       if (r.code) throw new Error(tz("patchelf 改 {p} 失败：{msg}", { p: e.rel, msg: r.err.trim().split("\n").pop() }));
     }
+    // 等完补库 / patchelf 再核一次：名字要是被别处抢了（极端情况下预留之外还有手写入口），宁可回滚也不覆盖
+    for (const e of entries) {
+      if (customCmdClash(e.cmd, id)) throw new Error(tz("命令 {c} 在安装期间被占了，已取消这次安装", { c: e.cmd }));
+    }
     fs.mkdirSync(CUSTOM_BIN, { recursive: true });
     for (const e of entries) {
       try { fs.chmodSync(path.join(appDir, e.rel), 0o755); } catch {}
@@ -439,15 +670,21 @@ async function customInstall(b) {
       dir, at: Date.now(), entries, libs, deps: got, unresolved: [...s.report.unresolved, ...still], readme: s.report.readme,
       bytes: s.report.bytes,
     };
-    fs.writeFileSync(path.join(dir, CUSTOM_REC), JSON.stringify(rec, null, 1));
-    const sk = path.join(SKILLS_DIR, "custom-" + id);
+    // 临时文件 + fsync + 换名：以前直接覆盖写，掉电 / 写满留下半截 JSON，整条记录被丢掉，
+    // 列表里没了但 bin 入口还在（195-Z.10）。写不进去就抛，交给下面的 catch 回滚并把失败报给界面
+    if (!writeAtomic(path.join(dir, CUSTOM_REC), JSON.stringify(rec, null, 1))) throw new Error(tz("组件记录没写进去（存储满了或没有权限），这次安装没有完成"));
+    const sk = path.join(SKILLS_DIR, "custom-" + id), ucb = ucAppBegin();
     fs.mkdirSync(sk, { recursive: true });
     fs.writeFileSync(path.join(sk, "SKILL.md"), customSkill(rec));
+    ucAppWrote([sk], ucb);
     log(`[custom] ${id} 已装：${entries.map((e) => e.cmd + "(" + e.kind + ")").join(" ")}，补库 ${got.length} 个`);
     return { ok: true, id, log: msgs, unresolved: rec.unresolved };
   } catch (e) {
     customRemove(id, true);
     return { ok: false, message: e.message, log: msgs };
+  } finally {
+    // 成功时入口文件已经写好（customCmdClash 认文件），失败时 customRemove 也清干净了：预留都可以放掉
+    for (const e of entries) if (CMD_RESERVED.get(e.cmd) === id) CMD_RESERVED.delete(e.cmd);
   }
 }
 
@@ -469,25 +706,64 @@ export function customRefresh() {
     }
   }
 }
+/** 组件记录的形状：至少得是个带合法 id、entries 是数组的普通对象 */
+const customRecShape = (j) => (!j || typeof j !== "object" || Array.isArray(j) ||
+  typeof j.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(j.id) || !Array.isArray(j.entries)) ? undefined : j;
+/** 读记录：loadState 把「没有」（missing）和「坏了」（bad）分开；坏记录的原文件会被留底成 .bad-*。
+ *  坏记录不能从列表里消失——bin 里的入口还在，界面得还能卸载 / 重装（195-Z.10）：
+ *  装好过的目录一定有 app/（安装时整个根目录搬到那里），记录没了也按 damaged 列出来；
+ *  记录坏了但连 app/ 都没有的半截目录同样列出来，好让用户清掉。 */
 function customRecords() {
   const out = [];
-  try { for (const d of fs.readdirSync(CUSTOM_DIR)) { if (d.startsWith(".")) continue; try { out.push(JSON.parse(fs.readFileSync(path.join(CUSTOM_DIR, d, CUSTOM_REC), "utf8"))); } catch {} } } catch {}
-  return out.sort((a, b) => b.at - a.at);
+  let list = []; try { list = fs.readdirSync(CUSTOM_DIR); } catch { return out; }
+  for (const d of list) {
+    if (d.startsWith(".")) continue;
+    const dir = path.join(CUSTOM_DIR, d);
+    let isDir = false; try { isDir = fs.lstatSync(dir).isDirectory(); } catch {}
+    if (!isDir) continue;
+    const { data, missing, bad } = loadState(path.join(dir, CUSTOM_REC), { shape: customRecShape, fallback: () => null });
+    if (!missing && !bad && data && data.id === d) { out.push(data); continue; }
+    let hasApp = false; try { hasApp = fs.lstatSync(path.join(dir, "app")).isDirectory(); } catch {}
+    if (bad || hasApp) out.push({ id: d, name: d, desc: "", source: "", at: 0, bytes: 0, entries: [], libs: [], deps: [], unresolved: [], damaged: true });
+  }
+  return out.sort((a, b) => (b.at || 0) - (a.at || 0));
 }
 function customList() {
   if (!PREFIX) return { supported: false };
   return { supported: true, gpu: fs.existsSync(path.join(PREFIX, "bin", "lgpu-run")), items: customRecords().map((r) => ({
     id: r.id, name: r.name, desc: r.desc, source: r.source, at: r.at, bytes: r.bytes, unresolved: r.unresolved || [],
     deps: (r.deps || []).length, entries: r.entries.map((e) => ({ cmd: e.cmd, kind: e.kind, gpu: e.gpu, patchelf: e.patchelf, ok: fs.existsSync(path.join(CUSTOM_BIN, e.cmd)) })),
+    // 记录坏了 / 装到一半：照样列出来（能卸），前端可以据此提示「记录损坏，建议重装」
+    damaged: !!r.damaged,
   })) };
+}
+/** 这个技能目录是不是我们给自定义组件生成的：真目录（不是软链），SKILL.md 是普通文件、开头是我们的模板 */
+function customSkillOurs(sk, id) {
+  try {
+    if (!fs.lstatSync(sk).isDirectory()) return false;
+    const f = path.join(sk, "SKILL.md"), st = fs.lstatSync(f);
+    if (!st.isFile() || st.size > (1 << 20)) return false;
+    const t = fs.readFileSync(f, "utf8");
+    return t.startsWith(`---\nname: custom-${id}\n`) && t.includes("（cccodroid 自定义组件）");
+  } catch { return false; }
+}
+/** 普通文件（不跟软链）的开头 n 字节；别的类型返回空串 */
+function headOf(f, n) {
+  try {
+    if (!fs.lstatSync(f).isFile()) return "";
+    const fd = fs.openSync(f, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try { const b = Buffer.alloc(n); return b.toString("utf8", 0, fs.readSync(fd, b, 0, n, 0)); } finally { fs.closeSync(fd); }
+  } catch { return ""; }
 }
 function customRemove(id, quiet) {
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(id)) return { ok: false, message: "bad id" };
   const dir = path.join(CUSTOM_DIR, id);
   if (!fs.existsSync(dir)) return { ok: false, message: "not installed" };
-  try { for (const f of fs.readdirSync(CUSTOM_BIN)) { const w = path.join(CUSTOM_BIN, f); if (fs.readFileSync(w, "utf8").slice(0, 400).includes("cccodroid-custom-id: " + id + "\n")) fs.rmSync(w, { force: true }); } } catch {}
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.rmSync(path.join(SKILLS_DIR, "custom-" + id), { recursive: true, force: true });
+  // 只看普通文件的开头：命令目录里要是混进一个 FIFO，整读会把网关卡死（11-04 报告 六-9）
+  try { for (const f of fs.readdirSync(CUSTOM_BIN)) { const w = path.join(CUSTOM_BIN, f); if (headOf(w, 400).includes("cccodroid-custom-id: " + id + "\n")) fs.rmSync(w, { force: true }); } } catch {}
+  rmTree(dir);
+  const sk = path.join(SKILLS_DIR, "custom-" + id);
+  if (customSkillOurs(sk, id)) { const ucb = ucAppBegin(); fs.rmSync(sk, { recursive: true, force: true }); ucAppWrote([sk], ucb); }
   if (!quiet) log(`[custom] ${id} 已卸载`);
   return { ok: true };
 }
@@ -514,7 +790,9 @@ async function handleCustom(req, res, p, u) {
   if (p === "/api/custom/upload") {
     // 程序可能很大（几百 MB）：流式落盘到暂存目录，不走 /api/upload 的 64 MB 内存缓冲
     if (!PREFIX) return sendJson(res, 200, { ok: false, message: "only available in cccodroid" });
-    const name = path.basename(u.searchParams.get("name") || "program").replace(/[^\w.+-]/g, "_").slice(0, 120) || "program";
+    // 落盘名只用 ASCII；显示名保留用户原来的（中文文件名别变成下划线，195-J.3）
+    const shown = path.basename(String(u.searchParams.get("name") || "program")).slice(0, 120) || "program";
+    const name = shown.replace(/[^\w.+-]/g, "_").slice(0, 120) || "program";
     const up = path.join(CUSTOM_DIR, ".uploads"); fs.mkdirSync(up, { recursive: true });
     try { for (const f of fs.readdirSync(up)) if (Date.now() - fs.statSync(path.join(up, f)).mtimeMs > 3600000) fs.rmSync(path.join(up, f), { force: true }); } catch {}
     const out = path.join(up, crypto.randomBytes(4).toString("hex") + "-" + name);
@@ -522,21 +800,28 @@ async function handleCustom(req, res, p, u) {
     const MAX = 2 * 1024 ** 3;
     if (+req.headers["content-length"] > MAX) return sendJson(res, 413, { ok: false, message: "file too large (max 2 GB)" });
     try {
-      await new Promise((resolve, reject) => {
-        const w = fs.createWriteStream(out); let n = 0;
-        req.on("data", (c) => { n += c.length; if (n > MAX) { req.unpipe(w); w.destroy(); req.destroy(); reject(Object.assign(new Error("file too large (max 2 GB)"), { big: true })); } });
-        req.pipe(w); w.on("finish", resolve); w.on("error", reject); req.on("error", reject);
-      });
+      let n = 0;
+      await pipeline(
+        req,
+        new Transform({
+          transform(c, _e, cb) {
+            n += c.length;
+            if (n > MAX) return cb(Object.assign(new Error("file too large (max 2 GB)"), { big: true }));
+            cb(null, c);
+          },
+        }),
+        fs.createWriteStream(out),
+      );
+      if (req.aborted || !req.complete) throw new Error("upload aborted");
     } catch (e) { fs.rmSync(out, { force: true }); return sendJson(res, e.big ? 413 : 500, { ok: false, message: e.message }); }
-    const r = await customAnalyze(out);
+    const r = await customAnalyze(out, shown);
     fs.rmSync(out, { force: true });
-    if (r.ok) r.source = r.source.replace(/^[0-9a-f]{8}-/, "");
     return sendJson(res, 200, r);
   }
   let body = {}; try { body = JSON.parse((await readBody(req)) || "{}"); } catch {}
   if (p === "/api/custom/analyze") return sendJson(res, 200, await customAnalyze(body.path));
   if (p === "/api/custom/install") return sendJson(res, 200, await customInstall(body));
-  if (p === "/api/custom/discard") { const s = CUSTOM_STAGES.get(String(body.stage || "")); if (s) { fs.rmSync(s.dir, { recursive: true, force: true }); CUSTOM_STAGES.delete(body.stage); } return sendJson(res, 200, { ok: true }); }
+  if (p === "/api/custom/discard") { const s = CUSTOM_STAGES.get(String(body.stage || "")); if (s) { rmTree(s.dir); CUSTOM_STAGES.delete(body.stage); } return sendJson(res, 200, { ok: true }); }
   if (p === "/api/custom/remove") return sendJson(res, 200, customRemove(String(body.id || "")));
   if (p === "/api/custom/try") return sendJson(res, 200, await customTry(String(body.id || ""), String(body.cmd || "")));
   return sendJson(res, 404, { error: "not found" });

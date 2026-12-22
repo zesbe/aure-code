@@ -29,6 +29,10 @@ jobs:
         run: node devkit/devkit.mjs modules --out out
       - name: 构建整包
         run: node devkit/devkit.mjs build --target "${{ inputs.target }}" --plan out/modules.plan.json --out out --cache cache
+      - name: 写入 release 字段到 lock
+        run: node -e 'const fs=require("fs"),f="out/devkit.lock.json",j=JSON.parse(fs.readFileSync(f));j.release=process.env.REL;fs.writeFileSync(f,JSON.stringify(j,null,2))'
+        env:
+          REL: ${{ inputs.tag }}
       - name: 发布 Release
         uses: softprops/action-gh-release@v2
         with:

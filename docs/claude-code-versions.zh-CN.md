@@ -64,5 +64,5 @@ node scripts/claude-verified.mjs list
 | `scripts/claude-verified.mjs`、`scripts/signed-pub.mjs` | 维护验证记录、签名发布（与 `notice.mjs` 共用发布部分） |
 | `gateway/gw/ccverified.mjs` | 取记录、验签、落盘到 `home/.cache/cccodroid/claude-verified.json` |
 | `gateway/web/app/10-settings-device.js` | 版本选单里的标记与确认 |
-| `android/java/cc/codroid/Updater.java`（`knownBad`） | 自动更新跳过有问题的版本 |
+| `android/java/cc/codaure/Updater.java`（`knownBad`） | 自动更新跳过有问题的版本 |
 | `gateway/tests/ccverified.test.mjs` | 验签、只往新的换、格式不对时的处理 |

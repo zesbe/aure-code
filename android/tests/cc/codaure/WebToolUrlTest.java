@@ -34,10 +34,10 @@ public final class WebToolUrlTest {
         String manifest = Files.readString(Path.of("android/AndroidManifest.xml"));
         ok(manifest.contains("android:name=\".WebToolActivity\""), "独立入口 Activity 已登记");
         ok(manifest.contains("android:process=\":webtool\""), "独立入口不嵌主界面进程");
-        String activity = Files.readString(Path.of("android/java/cc/codroid/WebToolActivity.java"));
+        String activity = Files.readString(Path.of("android/java/cc/codaure/WebToolActivity.java"));
         ok(activity.contains("WebView.setDataDirectorySuffix(\"webtool\")"), "Android 9+ 使用独立 WebView 数据目录");
         ok(activity.contains("setAcceptCookie(false)"), "旧系统无法分目录时禁止发送 Cookie");
-        String pane = Files.readString(Path.of("android/java/cc/codroid/BrowserPane.java"));
+        String pane = Files.readString(Path.of("android/java/cc/codaure/BrowserPane.java"));
         ok(pane.contains("WebToolActivity.allowed(url)"), "每次实际导航都重新校验 URL");
         ok(pane.contains("r.isForMainFrame()"), "主框架不接受仅用于子资源的 data/blob/about 地址");
         System.out.println("WebToolUrlTest OK (" + n + " checks)");

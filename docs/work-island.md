@@ -27,9 +27,9 @@ Displays Claude's live work status directly from cccodroid using **Android 16+ L
 |---|---|---|
 | State machine | `gateway/gw/work-island-core.mjs` | Events → redacted text, 1.5 s throttling, list progress, 3 s finish grace & 8 s idle collapse |
 | Gateway wiring | `gateway/gw/work-island.mjs` | Publishes `work_island` frames exclusively to `/api/events?notify=1` in built-in mode |
-| Host renderer | `android/java/cc/codroid/WorkIsland.java` | Standard Android 16+ Live Updates (reflection-safe on compileSdk 35), progress notification, 10 s preview |
-| Overlay capsule | `android/java/cc/codroid/WorkIslandOverlay.java` | Optional touch-through floating capsule |
-| Event bridge | `android/java/cc/codroid/Notify.java`, `Priv.java` | Reuses `/api/events?notify=1` SSE and `/api/app/island_*` control endpoints |
+| Host renderer | `android/java/cc/codaure/WorkIsland.java` | Standard Android 16+ Live Updates (reflection-safe on compileSdk 35), progress notification, 10 s preview |
+| Overlay capsule | `android/java/cc/codaure/WorkIslandOverlay.java` | Optional touch-through floating capsule |
+| Event bridge | `android/java/cc/codaure/Notify.java`, `Priv.java` | Reuses `/api/events?notify=1` SSE and `/api/app/island_*` control endpoints |
 
 ---
 

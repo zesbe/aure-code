@@ -22,7 +22,7 @@ Everything is in one file: `gateway/web/layout.js`. The rest of the UI only hide
 
 ## Foldables (experimental, since 0.4.18)
 
-The shell reads the fold from the vendor window extensions library that ships with the system (`androidx.window.extensions`), by reflection, so no AndroidX is needed (`android/java/cc/codroid/Fold.java`). The manifest declares the library as optional, so non-foldables install and run as before. `MainActivity.pushFold` converts the folds to CSS px relative to the WebView and hands them to the page:
+The shell reads the fold from the vendor window extensions library that ships with the system (`androidx.window.extensions`), by reflection, so no AndroidX is needed (`android/java/cc/codaure/Fold.java`). The manifest declares the library as optional, so non-foldables install and run as before. `MainActivity.pushFold` converts the folds to CSS px relative to the WebView and hands them to the page:
 
 - `<html data-fold="none|flat|half" data-fold-dir="v|h" data-folds="N">`, plus `--fold-x/--fold-y/--fold-w/--fold-h` for the first fold;
 - `window.__ccFold = { fold, vendor, list: [{ dir, x, y, w, h, type, state }, …] }` (a tri-fold reports two folds) and a `ccfold` event.

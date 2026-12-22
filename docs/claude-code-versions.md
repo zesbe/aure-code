@@ -64,5 +64,5 @@ Each command signs with the component-index key, verifies against the public key
 | `scripts/claude-verified.mjs`, `scripts/signed-pub.mjs` | Maintaining the record and publishing it signed (publishing shared with `notice.mjs`) |
 | `gateway/gw/ccverified.mjs` | Fetching, signature check, saving to `home/.cache/cccodroid/claude-verified.json` |
 | `gateway/web/app/10-settings-device.js` | Marks and confirmation in the version picker |
-| `android/java/cc/codroid/Updater.java` (`knownBad`) | Auto-update skips versions with known issues |
+| `android/java/cc/codaure/Updater.java` (`knownBad`) | Auto-update skips versions with known issues |
 | `gateway/tests/ccverified.test.mjs` | Signature check, newer-only replacement, malformed input |

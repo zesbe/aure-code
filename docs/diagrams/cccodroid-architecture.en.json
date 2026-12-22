@@ -44,7 +44,7 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/MainActivity.java",
+     "path": "android/java/cc/codaure/MainActivity.java",
      "line": 1897,
      "end_line": 1897
     },
@@ -70,7 +70,7 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/GatewayService.java",
+     "path": "android/java/cc/codaure/GatewayService.java",
      "line": 68,
      "end_line": 69
     }
@@ -92,7 +92,7 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/GwRuntime.java",
+     "path": "android/java/cc/codaure/GwRuntime.java",
      "line": 18,
      "end_line": 24
     },
@@ -240,17 +240,17 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/Updater.java",
+     "path": "android/java/cc/codaure/Updater.java",
      "line": 28,
      "end_line": 38
     },
     {
-     "path": "android/java/cc/codroid/Updater.java",
+     "path": "android/java/cc/codaure/Updater.java",
      "line": 175,
      "end_line": 178
     },
     {
-     "path": "android/java/cc/codroid/Installer.java",
+     "path": "android/java/cc/codaure/Installer.java",
      "line": 21,
      "end_line": 21
     }
@@ -271,12 +271,12 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/Updater.java",
+     "path": "android/java/cc/codaure/Updater.java",
      "line": 34,
      "end_line": 34
     },
     {
-     "path": "android/java/cc/codroid/Updater.java",
+     "path": "android/java/cc/codaure/Updater.java",
      "line": 45,
      "end_line": 45
     }
@@ -297,7 +297,7 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/ShizukuSetup.java",
+     "path": "android/java/cc/codaure/ShizukuSetup.java",
      "line": 50,
      "end_line": 50
     }
@@ -318,12 +318,12 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/Priv.java",
+     "path": "android/java/cc/codaure/Priv.java",
      "line": 31,
      "end_line": 37
     },
     {
-     "path": "android/java/cc/codroid/Priv.java",
+     "path": "android/java/cc/codaure/Priv.java",
      "line": 322,
      "end_line": 322
     }
@@ -398,7 +398,7 @@
    ],
    "sources": [
     {
-     "path": "android/java/cc/codroid/Env.java",
+     "path": "android/java/cc/codaure/Env.java",
      "line": 345,
      "end_line": 345
     },
@@ -435,7 +435,7 @@
      "end_line": 5
     },
     {
-     "path": "android/java/cc/codroid/DeviceTools.java",
+     "path": "android/java/cc/codaure/DeviceTools.java",
      "line": 54,
      "end_line": 54
     }

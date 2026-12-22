@@ -27,9 +27,9 @@
 |---|---|---|
 | 核心状态机 | `gateway/gw/work-island-core.mjs` | 事件 → 脱敏文案、1.5s 节流、清单进度、3s 收工宽限与 8s 收起（纯逻辑，可单测） |
 | 网关接入 | `gateway/gw/work-island.mjs` | 内置模式经 `/api/events?notify=1` 推状态帧给宿主，不占用 WebView 带宽；保留旧伴侣应用兼容 |
-| 宿主渲染 | `android/java/cc/codroid/WorkIsland.java` | Android 16+ 标准 Live Updates（反射兼容 compileSdk 35）、进度通知、10 秒试播 |
-| 悬浮胶囊 | `android/java/cc/codroid/WorkIslandOverlay.java` | 可选无岛兜底悬浮胶囊（触摸穿透、前台/锁屏自动隐身） |
-| 通知订阅与桥接 | `android/java/cc/codroid/Notify.java`、`Priv.java` | 复用现有 `/api/events?notify=1` 长连接与 `/api/app/island_*` 设置接口 |
+| 宿主渲染 | `android/java/cc/codaure/WorkIsland.java` | Android 16+ 标准 Live Updates（反射兼容 compileSdk 35）、进度通知、10 秒试播 |
+| 悬浮胶囊 | `android/java/cc/codaure/WorkIslandOverlay.java` | 可选无岛兜底悬浮胶囊（触摸穿透、前台/锁屏自动隐身） |
+| 通知订阅与桥接 | `android/java/cc/codaure/Notify.java`、`Priv.java` | 复用现有 `/api/events?notify=1` 长连接与 `/api/app/island_*` 设置接口 |
 
 ---
 

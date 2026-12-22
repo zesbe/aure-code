@@ -1,5 +1,5 @@
 // priv —— 经 cccodroid 应用进程里的 Shizuku binder，以 shell 身份（uid 2000）执行命令。
-// 协议见 android/java/cc/codroid/Priv.java。
+// 协议见 android/java/cc/codaure/Priv.java。
 import net from "node:net";
 
 // 私有目录里的文件套接字：别的应用抢不走（以前的抽象套接字 \0cc.codaure.priv 谁都能先绑 —— 审查 H2）

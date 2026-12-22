@@ -47,7 +47,7 @@ public class Wave5AndroidTest {
 
     private static String readSrc(String rel) throws Exception {
         Path p = Paths.get(rel);
-        if (!Files.exists(p)) p = Paths.get("android/java/cc/codroid").resolve(rel);
+        if (!Files.exists(p)) p = Paths.get("android/java/cc/codaure").resolve(rel);
         return new String(Files.readAllBytes(p), StandardCharsets.UTF_8);
     }
 
@@ -193,7 +193,7 @@ public class Wave5AndroidTest {
         eq("A11y.idleExpired 未超时不关闭", A11y.idleExpired(5_000L, 5_000L + 10 * 60_000L, 10), false);
         eq("A11y.idleExpired 超时触发关闭", A11y.idleExpired(5_000L, 5_000L + 10 * 60_000L + 1L, 10), true);
 
-        String gwSrc = readSrc("android/java/cc/codroid/GatewayService.java");
+        String gwSrc = readSrc("android/java/cc/codaure/GatewayService.java");
         check("GatewayService frozenAt 保留持久化墙钟 currentTimeMillis",
             gwSrc.contains("putLong(\"frozenAt\", System.currentTimeMillis())"));
 
